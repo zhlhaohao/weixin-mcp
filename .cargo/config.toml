@@ -1,0 +1,7 @@
+[target.x86_64-pc-windows-gnu]
+linker = "C:/msys64/mingw64/bin/gcc.exe"
+ar = "C:/msys64/mingw64/bin/ar.exe"
+
+[env]
+# windows-sys / parking_lot_core 的 build script 用 dlltool 生成 import lib
+PATH = { value = "C:/msys64/mingw64/bin", force = false }

@@ -1,0 +1,144 @@
+# weixin-mcp 设计
+
+> 定位：Windows 托盘守护 + MCP server 二合一（单 exe），让 doclens 的 agent 能通过**个人微信**
+> 联系你（owner）并收到你的回复。**零 AI 逻辑**——它是管道，不是大脑。
+>
+> 协议：腾讯 iLink Bot API（`@tencent-weixin/openclaw-weixin` 2.4.10 同源），
+> 接入点 `https://ilinkai.weixin.qq.com`，HTTP/JSON + AES-128-ECB 媒体。
+
+## 1. 目标与非目标
+
+| 做 | 不做 |
+|---|---|
+| agent → owner 主动发通知、问问题、要验证码 | 微信消息变成对话轮次（那是 channel 形态，已否决） |
+| owner 回复 → agent 拉取 | 多账号、群聊 |
+| 扫码登录 / 托盘常驻 / 消息流 / 自启 | 图片出站（第二版） |
+| 入站图片落盘给路径 | 入站视觉转述（prompt 约定 agent 自己 `inspect_image`） |
+
+## 2. 进程模型：单 exe 双模式
+
+```
+weixin-mcp.exe            → GUI 守护（egui）：托盘 + 主窗口 + 长轮询 getupdates
+weixin-mcp.exe --mcp      → stdio MCP server（被 doclens spawn）：4 个工具，无长轮询
+weixin-mcp.exe login      → CLI 终端二维码（调试用，GUI 的前置验证）
+weixin-mcp.exe poll       → CLI 前台长轮询（调试用）
+```
+
+两个运行实例通过 `%APPDATA%\weixin-mcp\` 下的文件通信：
+
+| 文件 | 写者 | 读者 | 并发策略 |
+|---|---|---|---|
+| `state.json` | GUI（token / base_url / bot_id / owner / sync_buf） | MCP | `fd-lock` 独占写，临时文件 + rename 原子替换 |
+| `context_tokens.json` | GUI（owner → token） | MCP | 同上 |
+| `pending.jsonl` | GUI 追加 `{id, from, text, image_path, ts, sensitive}` | MCP 读；MCP 追加 `{"ack": id}` 行 | 纯 append，单行原子 |
+| `events.jsonl` | GUI 追加 `in`；MCP 追加 `out` | GUI 面板 tail | 纯 append；1 MB 切文件，保留 5 个 |
+| `inbox/<ts>.<ext>` | GUI 落盘图片 | agent 经路径读 | — |
+| `logs/*.log` | 各自进程 | 人 | 按天滚动保留 7 天 |
+
+**约束**：GUI 没跑 → MCP 所有工具返回 `"微信桥接未运行，请先启动 weixin-mcp"`。
+MCP 进程**不发长轮询**，只做 `sendmessage` / `getconfig` / `sendtyping` 同步 HTTP。
+
+## 3. 账号与联系人
+
+- **单账号**。`state.json` 一份。
+- **owner = 扫码者**：登录 `confirmed` 响应的 `ilink_user_id`。登录即可用，**零冷启动**。
+- 非 owner 的入站消息：静默忽略 + 日志一行。
+- `context_token`：收到 owner 入站消息时缓存（`context_tokens.json`），出站 `sendmessage` 带上。
+  **没有 token 也发**（腾讯原包行为：warn 后照发），只是微信端呈现可能不在同一会话——真机验证项。
+- 面板：显示 owner ID、token 是否就绪、「重置主人」（清 owner + token，下次扫码重绑）。
+- token 失效（`ret/errcode == -14`）：停止轮询、托盘红、Windows toast；**不自动弹窗**。
+
+## 4. 入站（GUI 守护）
+
+长轮询 `POST ilink/bot/getupdates {get_updates_buf}`，服务端 hold ≤35s，游标每次成功响应后原子持久化。
+
+`item_list[].type`：
+
+| type | 处理 |
+|---|---|
+| 1 文本 | `text_item.text` |
+| 2 图片 | CDN 下载 → AES-128-ECB 解密 → `inbox/<ts>.jpg` → pending 带 `image_path` |
+| 3 语音 | `voice_item.text`（云端转文字）当文本；不解码 SILK |
+| 4 文件 / 5 视频 | 只记 `[文件: <file_name>]` / `[视频]`，不下载 |
+| 11/12 工具进度 | 忽略 |
+
+**pending 条目**：`{id, from, text?, image_path?, ts, sensitive: false}`，24h TTL。
+`fetch_replies` 默认只返回未过期；`include_expired=true` 拉全部。
+
+**脱敏**：`sensitive` 条目的 `text` 在 pending 与 events 中只存 `[已隐藏]`，原文只在 `wait_reply(sensitive=true)` 的那一次返回里出现。实现：GUI 把原文写到 `pending.jsonl` 时**不写**（sensitive 是 agent 侧标记，GUI 无法预知）——
+
+> **修正**：sensitive 由 agent 在 `wait_reply` 时声明，GUI 入站时不知道。所以 sensitive 语义只能是：
+> `wait_reply(sensitive=true)` 拉走的条目，**events.jsonl 里该条已被 GUI 记录**（无法撤回）。
+> 妥协方案：events 入站文本**一律**截断到 40 字符 + 不记图片路径；验证码通常 4–6 位，
+> 仍在其中。**最终决定：入站 events 只记 `[来自 owner]` 不记正文**，正文只在 pending 里（有 TTL）。
+> 这样 sensitive 不需要特殊处理，日志天然安全。
+
+## 5. 出站（MCP 进程）
+
+`notify(text)` 处理链：
+1. 删 `## 参考资料` 节（到下一个 `## ` 或文末）
+2. 删 `[N]` / `[N][M]` 标记
+3. 剥 Markdown 装饰：`**` `__` `*` `_` `#` `>` `~~~` 反引号；围栏代码块去围栏留内容；列表符号 `-` `*` `1.` 保留文字
+4. 按 `\n\n` 段落切，单段 >2000 字再硬切；顺序 `sendmessage`，每条一个 TEXT item
+5. 返回 `{sent: N, total_chars}`
+
+无 `raw` 开关。
+
+## 6. MCP 工具（stdio，`rmcp`）
+
+| 工具 | 入参 | 返回 |
+|---|---|---|
+| `notify` | `text`, `to?=owner` | `{sent, total_chars}` 或 `Error: 桥接未运行 / 发送失败 ret=X` |
+| `wait_reply` | `to`, `timeout_s=120`（≤600）, `sensitive=false` | `{reply: {text, image_path?, ts}}` 或 `{timeout: true, pending: 0}` |
+| `fetch_replies` | `include_expired=false` | `[{id, text, image_path?, ts}]` |
+| `contacts` | — | `[{id, name: "主人", token_ready, last_seen}]` |
+
+工具描述必须写明：`image_path` 非空时先 `inspect_image` 再作答。
+`wait_reply` / `fetch_replies` 拉走即标 `fetched`，不重复返回。
+
+## 7. GUI（egui/eframe）
+
+- **托盘**（`tray-item` crate）：图标三态（绿在线 / 黄连接中 / 红 token 失效或未登录）；
+  左键显示窗口；菜单：显示 / 重新登录 / 退出。关窗 = 隐藏。
+- **主窗口**：
+  - 状态卡：账号、owner、token 就绪、上次轮询时间；未登录时内嵌**二维码**（`qrcode` crate 把 `qrcode_img_content` URL 自渲染成 `ColorImage`）+ 验证码输入框 + 状态文字（等待扫码 / 已扫码请确认 / 需要验证码 / 已过期）
+  - 消息流：tail `events.jsonl`，最新在底，自动滚动；行格式 `HH:MM:SS ←/→ 对端 摘要`
+  - 操作：重新登录、重置主人、打开日志文件夹、开机自启开关（HKCU Run）
+- 中文字体：运行时加载 `C:\Windows\Fonts\msyh.ttc`，不打包。
+- 二维码 5 分钟过期，自动刷新最多 3 次。
+
+## 8. 日志
+
+- `tracing` + `tracing-appender`，按天滚动，保留 7 天。
+- **永不入日志**：`bot_token`、`context_token`、`typing_ticket`、`aeskey`、`qrcode` 标识。
+- 入站 events 不记正文（见 §4 修正）。
+
+## 9. 协议层要点（移植自腾讯包 / AstrBot）
+
+- 请求头：`iLink-App-Id: bot`、`iLink-App-ClientVersion: 132106`（2.4.10 → `int.from_bytes([2,4,10])`）、
+  `AuthorizationType: ilink_bot_token`、`X-WECHAT-UIN: base64(随机 uint32 十进制串)`、登录后 `Authorization: Bearer`
+- `base_info: {channel_version: "2.4.10", bot_agent: "weixin-mcp/0.1.0"}` 随每个业务 POST
+- 登录：`POST get_bot_qrcode?bot_type=3 {local_token_list}` → `GET get_qrcode_status` 35s 长轮询；
+  状态 `wait / scaned / need_verifycode / verify_code_blocked / expired / scaned_but_redirect / binded_redirect / confirmed`；
+  `redirect_host` 必须匹配 `(?:[a-z0-9-]+\.)+(?:weixin\.qq\.com|wechat\.com)`；登录请求不跟随 HTTP 重定向
+- 三层成功：网络 → HTTP 2xx + JSON → `ret`/`errcode` 为 0 或缺省
+- `-14` = token 失效；退避：失败 2s，连续 3 次 30s
+- 超时：getupdates 35s（采用服务端 `longpolling_timeout_ms`）、sendmessage 15s、其余 10s
+- 媒体：`ImageItem.aeskey`（hex）优先于 `media.aes_key`（base64 of raw 16B 或 base64 of 32-char hex，两者都兼容）；
+  下载优先 `CDNMedia.full_url`，回退 `novac2c.cdn.weixin.qq.com/c2c/download?encrypted_query_param=`
+- `message_id` uint64 一律按字符串处理
+
+## 10. 依赖选型
+
+tokio · reqwest(rustls) · serde/serde_json · aes+ecb+block-padding · base64 · md-5 · hex · rand ·
+rmcp · qrcode · anyhow · tracing(+appender) · fd-lock · eframe/egui · tray-item · winreg · dirs
+
+GNU 工具链（`x86_64-pc-windows-gnu`），不依赖 MSVC。
+
+## 11. 验证顺序
+
+1. `cargo test`：wiremock 模拟 8 种登录状态、`-14`、AES 往返、Markdown 过滤
+2. `weixin-mcp login` 真机扫码 → `poll` 收一条文本
+3. `--mcp` 用 MCP Inspector 调 4 工具；**验证不带 context_token 的 sendmessage 在微信端呈现**
+4. egui 托盘 + 面板
+5. doclens `mcp_client.py` 加 `builtin-weixin` 条目（有 exe 路径配置才挂）
