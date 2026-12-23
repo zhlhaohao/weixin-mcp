@@ -45,7 +45,7 @@ MCP 进程**不发长轮询**，只做 `sendmessage` / `getconfig` / `sendtyping
 - 非 owner 的入站消息：静默忽略 + 日志一行。
 - `context_token`：收到 owner 入站消息时缓存（`context_tokens.json`），出站 `sendmessage` 带上。
   **没有 token 也发**（腾讯原包行为：warn 后照发），只是微信端呈现可能不在同一会话——真机验证项。
-- 面板：显示 owner ID、token 是否就绪、「重置主人」（清 owner + token，下次扫码重绑）。
+- 面板：显示 owner ID、token 是否就绪。换主人 = 重新扫码（重新登录会覆盖 owner + 清 token）。**不设「重置主人」**：单独清 owner 会让"下一个发件人自动成为主人"的回退逻辑打开安全窗口。
 - token 失效（`ret/errcode == -14`）：停止轮询、托盘红、Windows toast；**不自动弹窗**。
 
 ## 4. 入站（GUI 守护）
@@ -103,7 +103,7 @@ MCP 进程**不发长轮询**，只做 `sendmessage` / `getconfig` / `sendtyping
 - **主窗口**：
   - 状态卡：账号、owner、token 就绪、上次轮询时间；未登录时内嵌**二维码**（`qrcode` crate 把 `qrcode_img_content` URL 自渲染成 `ColorImage`）+ 验证码输入框 + 状态文字（等待扫码 / 已扫码请确认 / 需要验证码 / 已过期）
   - 消息流：tail `events.jsonl`，最新在底，自动滚动；行格式 `HH:MM:SS ←/→ 对端 摘要`
-  - 操作：重新登录、重置主人、打开日志文件夹、开机自启开关（HKCU Run）
+  - 操作：重新登录（= 换主人）、打开日志文件夹、开机自启开关（HKCU Run）
 - 中文字体：运行时加载 `C:\Windows\Fonts\msyh.ttc`，不打包。
 - 二维码 5 分钟过期，自动刷新最多 3 次。
 

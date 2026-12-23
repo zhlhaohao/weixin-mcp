@@ -118,7 +118,6 @@ struct App {
     lbl_status: nwg::Label,
     lbl_owner: nwg::Label,
     btn_login: nwg::Button,
-    btn_reset_owner: nwg::Button,
     btn_logs: nwg::Button,
     chk_autostart: nwg::CheckBox,
 
@@ -202,20 +201,6 @@ fn on_event(app: &App, evt: nwg::Event, evt_data: &nwg::EventData, handle: &nwg:
         E::OnButtonClick => {
             if handle == &app.btn_login.handle {
                 let _ = app.tx_cmd.send(UiCmd::StartLogin);
-            } else if handle == &app.btn_reset_owner.handle {
-                let params = nwg::MessageParams {
-                    title: "重置主人",
-                    content: "清空 owner 与 context_token？下次扫码重新绑定。",
-                    buttons: nwg::MessageButtons::YesNo,
-                    icons: nwg::MessageIcons::Question,
-                };
-                if nwg::modal_message(&app.window, &params) == nwg::MessageChoice::Yes {
-                    let _ = store::update_state(|s| {
-                        s.owner_id.clear();
-                    });
-                    let _ = store::update_tokens(|t| t.clear());
-                    refresh_static(app);
-                }
             } else if handle == &app.btn_logs.handle {
                 if let Ok(d) = store::logs_dir() {
                     let _ = std::fs::create_dir_all(&d);
@@ -635,7 +620,6 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         lbl_status: Default::default(),
         lbl_owner: Default::default(),
         btn_login: Default::default(),
-        btn_reset_owner: Default::default(),
         btn_logs: Default::default(),
         chk_autostart: Default::default(),
         frame_login: Default::default(),
@@ -700,8 +684,7 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         .parent(&app.window)
         .build(&mut app.lbl_owner)?;
     nwg::Button::builder().text("扫码登录 / 重新登录").size(sz(170, 30)).position(pos(PAD, BTN_ROW_Y)).parent(&app.window).build(&mut app.btn_login)?;
-    nwg::Button::builder().text("重置主人").size(sz(100, 30)).position(pos(PAD + 180, BTN_ROW_Y)).parent(&app.window).build(&mut app.btn_reset_owner)?;
-    nwg::Button::builder().text("打开日志").size(sz(100, 30)).position(pos(PAD + 290, BTN_ROW_Y)).parent(&app.window).build(&mut app.btn_logs)?;
+    nwg::Button::builder().text("打开日志").size(sz(100, 30)).position(pos(PAD + 180, BTN_ROW_Y)).parent(&app.window).build(&mut app.btn_logs)?;
     nwg::CheckBox::builder()
         .text("开机自启")
         .size(sz(110, 30))
