@@ -283,7 +283,7 @@ fn refresh_events(app: &App) {
                 app.lbl_login_hint.set_text("请用微信扫码（bot 微信号）");
                 app.txt_verify.set_visible(false);
                 app.btn_verify.set_visible(false);
-                app.frame_login.set_visible(true);
+                set_login_panel(app, true);
                 app.window.set_visible(true);
             }
             Ok(UiEvent::Exited) => {
@@ -327,7 +327,8 @@ fn refresh_events(app: &App) {
                 }
                 s.push('\n');
             }
-            app.txt_events.set_text(&s);
+            app.txt_events.set_text_unix2dos(&s); // Win32 EDIT 控件只认 CRLF 换行
+
         }
     }
 }
@@ -359,7 +360,7 @@ fn handle_login_step(app: &App, step: LoginStep) {
         }
         LoginStep::Confirmed(_) => {
             // state 已由后端写入；UI 只刷新
-            app.frame_login.set_visible(false);
+            set_login_panel(app, false);
             refresh_static(app);
         }
     }
@@ -562,11 +563,61 @@ fn set_autostart(on: bool) -> Result<()> {
 
 // ---------- 构建 UI ----------
 
+// ---------- 尺寸单位 ----------
+//
+// **全部传逻辑值（96 DPI 基准）**。nwg 内部已做 DPI 换算：Window/控件 builder 用
+// `physical_to_logical`，Font builder 用 `logical_to_physical`。外面再乘 scale_factor 会双重缩放
+// （2026-12-23 真机：250% 屏上窗口 560×720 被放大到 1400×1800 占满屏）。
+// `px()` 保留为恒等函数，只为让调用点显式标注"这是逻辑像素"。
+
+fn px(v: i32) -> i32 {
+    v
+}
+
+fn sz(w: i32, h: i32) -> (i32, i32) {
+    (w, h)
+}
+
+fn pos(x: i32, y: i32) -> (i32, i32) {
+    (x, y)
+}
+
+/// 字号直接传逻辑值（Font builder 内部 `logical_to_physical`）
+fn font_pt(pt: u32) -> u32 {
+    pt
+}
+
+/// 布局常量（逻辑像素）
+const WIN_W: i32 = 560;
+const WIN_H: i32 = 640;
+const PAD: i32 = 20;
+const INNER_W: i32 = WIN_W - PAD * 2;
+const BTN_ROW_Y: i32 = 96;
+const LOGIN_FRAME_H: i32 = 330;
+/// 登录区隐藏 / 显示时消息流标题的 y
+const EVENTS_Y_COMPACT: i32 = BTN_ROW_Y + 40;
+const EVENTS_Y_WITH_LOGIN: i32 = BTN_ROW_Y + 38 + LOGIN_FRAME_H + 8;
+
 fn build_font() -> nwg::Font {
     // 中文字体：系统 UI 字体（微软雅黑），不打包
     let mut f = nwg::Font::default();
-    let _ = nwg::Font::builder().family("Microsoft YaHei UI").size(15).build(&mut f);
+    let _ = nwg::Font::builder().family("Microsoft YaHei UI").size(font_pt(16)).build(&mut f);
     f
+}
+
+/// 登录区显隐 + 消息流位置联动
+fn set_login_panel(app: &App, visible: bool) {
+    app.frame_login.set_visible(visible);
+    let y = if visible { EVENTS_Y_WITH_LOGIN } else { EVENTS_Y_COMPACT };
+    let (_, py) = pos(0, y);
+    // 标题行 28（按钮 22 + 下方 6px 间距）
+    let (_, h_events_label) = sz(0, 28);
+    let (_, h_events_box) = sz(0, WIN_H - y - 28 - 12 - PAD);
+    let u = |v: i32| v.max(0) as u32;
+    app.lbl_events.set_position(px(PAD), py);
+    app.btn_clear_view.set_position(px(WIN_W - PAD - 100), py);
+    app.txt_events.set_size(u(px(INNER_W)), u(h_events_box));
+    app.txt_events.set_position(px(PAD), py + h_events_label);
 }
 
 fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi> {
@@ -602,8 +653,7 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         state: RefCell::new(UiState::default()),
     };
 
-
-    // 图标：程序生成一个 32x32 绿色圆点（不依赖 .ico 资源文件）
+    // 图标：程序生成 32x32 圆点（手拼 ICO 容器），不依赖 .ico 资源文件
     let icon_ok = make_icon_ico([40, 160, 60, 255]);
     let icon_warn = make_icon_ico([220, 170, 0, 255]);
     let icon_err = make_icon_ico([220, 50, 50, 255]);
@@ -613,7 +663,7 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
 
     nwg::Window::builder()
         .title("weixin-mcp")
-        .size((520, 680))
+        .size(sz(WIN_W, WIN_H))
         .center(true)
         .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::MINIMIZE_BOX | nwg::WindowFlags::SYS_MENU)
         .build(&mut app.window)?;
@@ -633,82 +683,77 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
     // ---- 状态区 ----
     nwg::Label::builder()
         .text("weixin-mcp · 个人微信桥接")
-        
-        .size((480, 28))
-        .position((20, 14))
+        .size(sz(INNER_W, 28))
+        .position(pos(PAD, 10))
         .parent(&app.window)
         .build(&mut app.lbl_title)?;
     nwg::Label::builder()
         .text("● 未登录")
-        
-        .size((240, 26))
-        .position((20, 48))
+        .size(sz(240, 26))
+        .position(pos(PAD, 38))
         .parent(&app.window)
         .build(&mut app.lbl_status)?;
     nwg::Label::builder()
         .text("账号：未登录    主人：未绑定")
-        
-        .size((480, 24))
-        .position((20, 78))
+        .size(sz(INNER_W, 24))
+        .position(pos(PAD, 64))
         .parent(&app.window)
         .build(&mut app.lbl_owner)?;
-    nwg::Button::builder().text("扫码登录 / 重新登录").size((160, 30)).position((20, 110)).parent(&app.window).build(&mut app.btn_login)?;
-    nwg::Button::builder().text("重置主人").size((100, 30)).position((190, 110)).parent(&app.window).build(&mut app.btn_reset_owner)?;
-    nwg::Button::builder().text("打开日志").size((100, 30)).position((300, 110)).parent(&app.window).build(&mut app.btn_logs)?;
+    nwg::Button::builder().text("扫码登录 / 重新登录").size(sz(170, 30)).position(pos(PAD, BTN_ROW_Y)).parent(&app.window).build(&mut app.btn_login)?;
+    nwg::Button::builder().text("重置主人").size(sz(100, 30)).position(pos(PAD + 180, BTN_ROW_Y)).parent(&app.window).build(&mut app.btn_reset_owner)?;
+    nwg::Button::builder().text("打开日志").size(sz(100, 30)).position(pos(PAD + 290, BTN_ROW_Y)).parent(&app.window).build(&mut app.btn_logs)?;
     nwg::CheckBox::builder()
         .text("开机自启")
-        
-        .size((110, 30))
-        .position((410, 110))
+        .size(sz(110, 30))
+        .position(pos(PAD + 400, BTN_ROW_Y))
         .check_state(if autostart_enabled() { nwg::CheckBoxState::Checked } else { nwg::CheckBoxState::Unchecked })
         .parent(&app.window)
         .build(&mut app.chk_autostart)?;
 
-    // ---- 登录区 ----
+    // ---- 登录区（Frame 容器；二维码 252 逻辑像素 + 提示 + 验证码行） ----
     nwg::Frame::builder()
-        .size((480, 300))
-        .position((20, 150))
+        .size(sz(INNER_W, LOGIN_FRAME_H))
+        .position(pos(PAD, BTN_ROW_Y + 38))
         .parent(&app.window)
         .build(&mut app.frame_login)?;
-    app.frame_login.set_visible(false);
+    let qr_sz = 252;
     nwg::ImageFrame::builder()
-        .size((260, 260))
-        .position((110, 10))
+        .size(sz(qr_sz, qr_sz))
+        .position(pos((INNER_W - qr_sz) / 2, 8))
         .parent(&app.frame_login)
         .build(&mut app.img_qr)?;
     nwg::Label::builder()
         .text("请用微信扫码")
-        
-        .size((440, 22))
-        .position((20, 270))
+        .size(sz(INNER_W - 40, 22))
+        .position(pos(20, qr_sz + 14))
         .parent(&app.frame_login)
         .build(&mut app.lbl_login_hint)?;
     nwg::TextBox::builder()
-        
-        .size((200, 28))
-        .position((20, 296))
+        .size(sz(200, 28))
+        .position(pos(20, qr_sz + 44))
         .parent(&app.frame_login)
         .build(&mut app.txt_verify)?;
     app.txt_verify.set_visible(false);
-    nwg::Button::builder().text("提交验证码").size((120, 28)).position((230, 296)).parent(&app.frame_login).build(&mut app.btn_verify)?;
+    nwg::Button::builder().text("提交验证码").size(sz(120, 28)).position(pos(230, qr_sz + 44)).parent(&app.frame_login).build(&mut app.btn_verify)?;
     app.btn_verify.set_visible(false);
-    nwg::Button::builder().text("取消").size((80, 28)).position((370, 296)).parent(&app.frame_login).build(&mut app.btn_cancel_login)?;
+    nwg::Button::builder().text("取消").size(sz(80, 28)).position(pos(360, qr_sz + 44)).parent(&app.frame_login).build(&mut app.btn_cancel_login)?;
     app.btn_cancel_login.set_visible(false);
 
     // ---- 消息流 ----
-    nwg::Label::builder().text("消息流").size((200, 24)).position((20, 460)).parent(&app.window).build(&mut app.lbl_events)?;
-    nwg::Button::builder().text("清空显示").size((90, 24)).position((410, 460)).parent(&app.window).build(&mut app.btn_clear_view)?;
+    nwg::Label::builder().text("消息流").size(sz(200, 24)).position(pos(PAD, EVENTS_Y_COMPACT)).parent(&app.window).build(&mut app.lbl_events)?;
+    nwg::Button::builder().text("清空显示").size(sz(100, 22)).position(pos(WIN_W - PAD - 100, EVENTS_Y_COMPACT)).parent(&app.window).build(&mut app.btn_clear_view)?;
     let mut font_events = nwg::Font::default();
-    let _ = nwg::Font::builder().family("Consolas").size(14).build(&mut font_events);
+    let _ = nwg::Font::builder().family("Consolas").size(font_pt(15)).build(&mut font_events);
     nwg::TextBox::builder()
         .font(Some(&font_events))
-        .size((480, 180))
-        .position((20, 488))
+        .size(sz(INNER_W, WIN_H - EVENTS_Y_COMPACT - 24 - 12 - PAD))
+        .position(pos(PAD, EVENTS_Y_COMPACT + 24))
         .readonly(true)
-        .flags(nwg::TextBoxFlags::VSCROLL | nwg::TextBoxFlags::AUTOVSCROLL)
+        // 必须显式带 VISIBLE：.flags() 覆盖默认集（默认含 WS_VISIBLE），漏了控件不显示
+        .flags(nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::VSCROLL | nwg::TextBoxFlags::AUTOVSCROLL) // 无 HSCROLL：多行自动换行
         .parent(&app.window)
         .build(&mut app.txt_events)?;
-
+    set_login_panel(&app, false);
 
     let app = Rc::new(app);
     let ui = AppUi { inner: app.clone(), handler: RefCell::new(Vec::new()) };
@@ -783,6 +828,9 @@ pub fn run() -> Result<()> {
     let (tx_event, rx_event) = channel::<UiEvent>();
 
     nwg::init()?;
+    // DPI 感知：必须在任何窗口创建前调用；之后所有尺寸经 px() 按逻辑值换算
+    #[allow(deprecated)]
+    unsafe { nwg::set_dpi_awareness() };
     let _ = nwg::Font::set_global_default(Some(build_font()));
 
     let ui = build_ui(tx_cmd.clone(), rx_event)?;
