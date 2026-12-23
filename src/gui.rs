@@ -136,7 +136,6 @@ struct App {
     txt_events: nwg::TextBox,
     btn_clear_view: nwg::Button,
 
-    timer: nwg::Timer,
 
     // 通道
     tx_cmd: Sender<UiCmd>,
@@ -238,9 +237,6 @@ fn on_event(app: &App, evt: nwg::Event, evt_data: &nwg::EventData, handle: &nwg:
                     let _ = nwg::modal_info_message(&app.window, "开机自启", &format!("设置失败：{e}"));
                 }
             }
-        }
-        E::OnTimerTick => {
-            refresh_events(app);
         }
         _ => {}
     }
@@ -520,6 +516,7 @@ fn spawn_backend(tx_event: Sender<UiEvent>, rx_cmd: Receiver<UiCmd>) -> Result<(
                     let b = backend;
                     backend.rt.spawn(async move {
                         if let Err(e) = b.run_login_flow().await {
+                            tracing::error!("login flow failed: {e:#}");
                             let _ = b.tx_event.send(UiEvent::LoginError(e.to_string()));
                         }
                     });
@@ -600,7 +597,6 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         lbl_events: Default::default(),
         txt_events: Default::default(),
         btn_clear_view: Default::default(),
-        timer: Default::default(),
         tx_cmd,
         rx_event,
         state: RefCell::new(UiState::default()),
@@ -713,32 +709,15 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         .parent(&app.window)
         .build(&mut app.txt_events)?;
 
-    #[allow(deprecated)]
-    nwg::Timer::builder().interval(500).parent(&app.window).build(&mut app.timer)?;
-    app.timer.start();
 
     let app = Rc::new(app);
     let ui = AppUi { inner: app.clone(), handler: RefCell::new(Vec::new()) };
 
-    // 事件绑定：窗口 + 托盘 + 各控件
-    let handles: Vec<nwg::ControlHandle> = vec![
-        app.window.handle.clone(),
-        app.tray.handle.clone(),
-        app.tray_show.handle.clone(),
-        app.tray_relogin.handle.clone(),
-        app.tray_exit.handle.clone(),
-        app.btn_login.handle.clone(),
-        app.btn_reset_owner.handle.clone(),
-        app.btn_logs.handle.clone(),
-        app.btn_verify.handle.clone(),
-        app.btn_cancel_login.handle.clone(),
-        app.btn_clear_view.handle.clone(),
-        app.timer.handle.clone(),
-        app.chk_autostart.handle.clone(),
-    ];
-    for h in handles {
+    // 事件绑定：只绑顶层窗口。full_bind_event_handler 会递归绑定所有子控件；
+    // 托盘 / 菜单项不是 HWND，它们的事件经 window 消息循环派发，在 on_event 里按 handle 比对识别。
+    {
         let app2 = app.clone();
-        let handler = nwg::full_bind_event_handler(&h, move |evt, data, handle| {
+        let handler = nwg::full_bind_event_handler(&app.window.handle, move |evt, data, handle| {
             on_event(&app2, evt, &data, &handle)
         });
         ui.handler.borrow_mut().push(handler);
@@ -815,9 +794,15 @@ pub fn run() -> Result<()> {
         let _ = ui.tx_cmd.send(UiCmd::StartLogin);
     }
 
-    // 消息循环：每轮 drain 一次通道（Timer 500ms 也兜底刷新）
-    nwg::dispatch_thread_events_with_callback(|| {
-        std::thread::sleep(Duration::from_millis(30));
+    // 消息循环：每轮 drain 通道 + 刷新面板。callback 在每批消息处理完后调用，
+    // 轮询节奏由 callback 内 sleep 控制（30ms 对人眼即时，CPU 可忽略）。
+    let ui_rc = Rc::new(());
+    let _ = ui_rc;
+    let app_ptr: *const App = &*ui;
+    nwg::dispatch_thread_events_with_callback(move || {
+        // SAFETY: ui 存活至 dispatch 返回；App 字段均在主线程访问
+        unsafe { refresh_events(&*app_ptr) };
+        std::thread::sleep(Duration::from_millis(50));
     });
 
     // 退出：停守护
