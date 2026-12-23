@@ -196,9 +196,9 @@ fn take_pending(user: &str) -> Result<Option<ReplyItem>, ErrorData> {
 /// 分段发送的段间间隔（保留：对服务端限速保险）
 const SEGMENT_GAP_MS: u64 = 1500;
 
-/// 真机 2026-12-23：`ret=-2 prepare failed` = **context_token 过期**，不是限速。
-/// 已知数据点：持续出站可续期到 ≥23 min，28 min 失败；静默阈值见 DESIGN §11。
-/// 重试无效，必须让收件人先发一条消息刷新 token。直接返回可操作的错误。
+/// 真机 2026-12-23：`ret=-2 prepare failed` = context_token 失效（会话级），不是限速。
+/// token 实测有效期 ≥ 2 h；全天仅两次 -2 未复现（疑似守护重启竞争）。重试无效，
+/// 返回可操作提示让用户给 bot 发一条消息。
 const ERRCODE_TOKEN_EXPIRED: i64 = -2;
 
 async fn send_with_retry(client: &Client, to: &str, s: &str, token: &str, run_id: &str) -> Result<String, ErrorData> {

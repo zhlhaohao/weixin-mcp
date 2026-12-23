@@ -44,7 +44,9 @@ MCP 进程**不发长轮询**，只做 `sendmessage` / `getconfig` / `sendtyping
 - **owner = 扫码者**：登录 `confirmed` 响应的 `ilink_user_id`。登录即可用，**零冷启动**。
 - 非 owner 的入站消息：静默忽略 + 日志一行。
 - `context_token`：收到 owner 入站消息时缓存（`context_tokens.json`），出站 `sendmessage` 带上。
-  **没有 token 也发**（腾讯原包行为：warn 后照发），只是微信端呈现可能不在同一会话——真机验证项。
+  **有效期很长**——真机实测距上次入站 **≥2 小时 17 分钟**仍可发送（见 §11）。`notify` 基本不受限。
+  没有 token 时照发（腾讯原包行为：warn 后照发），但微信端呈现可能不在同一会话——未验证。
+  若发送遇 `ret=-2`，`notify` 返回"请让用户先发一条消息"，agent 据此提示。
 - 面板：显示 owner ID、token 是否就绪。换主人 = 重新扫码（重新登录会覆盖 owner + 清 token）。**不设「重置主人」**：单独清 owner 会让"下一个发件人自动成为主人"的回退逻辑打开安全窗口。
 - token 失效（`ret/errcode == -14`）：停止轮询、托盘红、Windows toast；**不自动弹窗**。
 
@@ -144,8 +146,8 @@ GNU 工具链（`x86_64-pc-windows-gnu`），不依赖 MSVC。
 | `confirmed.ilink_user_id` 是 bot 还是扫码者 | **扫码者**。实测 bot 自身 ID 形如 `xxx@im.bot`，`ilink_user_id` 形如 `xxx@im.wechat`，两者不同。§3 "owner = 扫码者" 成立 |
 | 入站消息链路 | ✅ owner 发"你好" → `getupdates` 收到 → `pending.jsonl` 落盘 → `events.jsonl` 记 `[来自 owner] 文本`（不记正文） |
 | `context_token` 缓存 | ✅ 首条入站后 `context_tokens.json` 持久化，后续 `sendmessage` 带上 |
-| **`ret=-2 prepare failed` 语义** | **= context_token 过期**，不是限速。重试无效，`notify` 直接返回"请让用户先发一条消息" |
-| **context_token 有效期**（三组实验） | ① 静默 15 min 后单发 ✅；② 持续出站（每 2.5–5 min）续期到 ≥23 min，28 min ❌；③ 守护重启（`notifystart`）后立即发 ✅，不作废 token。**一次未复现异常**：11:31 距入站 13 min 静默失败。设计上按"≥15 min，可持续出站续期"对待，`notify` 失败时给可操作提示 |
+| **`ret=-2 prepare failed` 语义** | **context_token 失效**（不是限速）。重试无效，`notify` 直接返回"请让用户先发一条消息" |
+| **context_token 有效期**（全天累计数据） | **≥ 2 h 17 min**（16:05 发送成功，token 来自 13:48 的入站）。全天绝大多数发送成功；仅两次 `-2`（11:31 距入站 13 min；13:07 距入站 25 min）**均未复现**，两次之前都有守护重启，疑似竞争。设计结论：**`notify` 基本不受 token 时效限制**，`-2` 当偶发处理，给可操作提示即可 |
 | `baseurl` | 与默认入口相同（`ilinkai.weixin.qq.com`），未触发 `scaned_but_redirect` |
 | 二维码 | 终端半块字符渲染（`weixin-mcp login`）与 GUI 24-bit BMP 渲染均可扫 |
 | 待验证 | 不带 `context_token` 的 `sendmessage` 在微信端呈现（已不阻塞——首条入站后必有 token）；5 分钟 TTL / 35s hold 与服务端是否一致（本次未触发过期） |

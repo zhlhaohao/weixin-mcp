@@ -34,7 +34,7 @@ src/
 - `redirect_host` 必须匹配 `(?:[a-z0-9-]+\.)+(?:weixin\.qq\.com|wechat\.com)`，登录请求禁止自动跟随重定向
 - 三层成功条件缺一不可：网络 → HTTP 2xx + JSON → `ret`/`errcode` 为 0。HTTP 200 ≠ 已投递
 - `-14` = token 失效（bot_token 级），守护停止；不是普通超时
-- `-2`（`prepare failed`）= **context_token 过期**（会话级），不是限速——重试无效，`notify` 返回"请让用户先发一条消息"。真机数据：持续出站可续期到 ≥23 min，28 min 失败；静默阈值见 DESIGN §11
+- `-2`（`prepare failed`）= context_token 失效（会话级），不是限速——重试无效，`notify` 返回"请让用户先发一条消息"。真机数据：token 有效期 ≥ 2 h；全天仅两次 `-2` 未复现（之前都有守护重启，疑似竞争）
 - `sendmessage` 缺 `context_token` 时腾讯原包 warn 后照发；我们缓存有就带，没有就空串
 
 ### 持久化
