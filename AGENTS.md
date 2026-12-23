@@ -33,7 +33,9 @@ src/
 - `message_id` 是 uint64：一律按字符串处理，`lossless_u64` 模块不动
 - `redirect_host` 必须匹配 `(?:[a-z0-9-]+\.)+(?:weixin\.qq\.com|wechat\.com)`，登录请求禁止自动跟随重定向
 - 三层成功条件缺一不可：网络 → HTTP 2xx + JSON → `ret`/`errcode` 为 0。HTTP 200 ≠ 已投递
-- `-14` = token 失效，守护停止；不是普通超时
+- `-14` = token 失效（bot_token 级），守护停止；不是普通超时
+- `-2`（`prepare failed`）= **context_token 过期**（会话级），不是限速——重试无效，`notify` 返回"请让用户先发一条消息"。真机数据：持续出站可续期到 ≥23 min，28 min 失败；静默阈值见 DESIGN §11
+- `sendmessage` 缺 `context_token` 时腾讯原包 warn 后照发；我们缓存有就带，没有就空串
 
 ### 持久化
 - `state.json` 写必须走 `update_state()`（fd-lock + 临时文件 + rename），不许直接 `fs::write`
@@ -74,24 +76,30 @@ src/
 |---|---|
 | ilink 协议层 + 单测 | ✅ |
 | store / text | ✅ |
-| CLI `login` / `poll` | ✅ 代码完成，**真机未验证** |
+| CLI `login` / `poll` | ✅ 真机验证 2026-12-23 |
 | MCP 4 工具 | ✅ 代码完成，**Inspector 未验证** |
-| egui 托盘 + 面板 | ⬜ 桩 |
+| nwg 托盘 + 面板 | ✅ 真机验证 2026-12-23（egui 弃用，#3655） |
 | doclens 侧 `mcp_client.py` 加条目 | ⬜ |
 
-### 真机验证待回答的问题（验证后把结论写进 DESIGN.md）
+### 真机已回答（详见 DESIGN.md §11）
 
-1. 扫码 `confirmed` 返回的 `ilink_user_id` 是 **bot 自己**还是**扫码者**？如果 bot 本身，`owner = ilink_user_id` 的设计要改成"第一个发件人 = owner"
-2. 不带 `context_token` 的 `sendmessage` 在微信端怎么呈现——落独立会话？不显示？
-3. 二维码 5 分钟 TTL、`getupdates` 35s hold 是否和服务端一致
+1. `ilink_user_id` = **扫码者**，owner 绑定设计成立
+2. 入站 / context_token 缓存 / events 脱敏 全部按预期
 
-### GUI 实现要点（阶段 4）
+### 真机待回答
 
-- `eframe` 0.31 单 viewport；托盘用 `tray-item` crate（Win32 `Shell_NotifyIcon`），关窗 = 隐藏
-- 二维码用 `qrcode` crate 把 `qrcode_img_content` **URL** 自渲染成 `egui::ColorImage`，不下载
-- 中文字体运行时加载 `C:\Windows\Fonts\msyh.ttc`，不打包
-- 守护跑在 tokio runtime 的独立线程，GUI 用 `std::sync::mpsc` 或 `watch` 订阅 `BridgeEvent`
-- 消息流面板 `tail` `events.jsonl`，入站显示 `[来自 owner]`，出站显示摘要前 40 字
+- 不带 `context_token` 的 `sendmessage` 微信端呈现（不阻塞）
+- 二维码 5 分钟 TTL、`getupdates` 35s hold 是否和服务端一致
+
+### GUI 实现要点（已落地，nwg）
+
+- `native-windows-gui` 1.0.13，不用 derive 宏（已废弃）；GNU 工具链可编，**不需要 MSVC / WebView**
+- 事件只绑顶层 `Window`（`full_bind_event_handler` 递归绑子控件）；托盘/菜单项不是 HWND，单独绑会 panic
+- 刷新由 `dispatch_thread_events_with_callback` 每轮驱动（`Timer` 不可绑定且 deprecated）
+- 托盘三色图标程序生成（手拼 ICO 容器），`tray.set_icon` 运行时切换
+- 二维码 `qrcode` → 手拼 24-bit BMP → `Bitmap::builder().source_bin`，不经 WIC
+- `Label` 没有 `set_text_color`（颜色只在构造时 hook）——状态用文字 + 托盘图标表达
+- 后端线程：`Box::leak` 一个 `Backend { rt, shutdown: Mutex<Option<watch::Sender>> }`，登录流程 `&'static self`
 
 ## 提交约定
 

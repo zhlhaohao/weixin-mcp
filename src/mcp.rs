@@ -121,11 +121,14 @@ impl WeixinMcp {
         let segs = text::segment(&cleaned, text::SEGMENT_CHARS);
         let run_id = new_client_id();
         let mut sent = 0usize;
-        for s in &segs {
-            let resp = client.send_text(&to, s, &token, &new_client_id(), &run_id).await.map_err(net_err)?;
-            let _ = resp;
+        for (i, s) in segs.iter().enumerate() {
+            // 段间延迟：服务端对连续 sendmessage 限速（实测 ~1 分钟 8 条触发 ret=-2）
+            if i > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(SEGMENT_GAP_MS)).await;
+            }
+            let status = send_with_retry(&client, &to, s, &token, &run_id).await?;
+            store::append_event("out", summarize(s), &status).map_err(internal)?;
             sent += 1;
-            store::append_event("out", summarize(s), "ok").map_err(internal)?;
         }
         Ok(json!({ "sent": sent, "total_chars": cleaned.chars().count(), "context_token_used": !token.is_empty() }).to_string())
     }
@@ -190,6 +193,25 @@ fn take_pending(user: &str) -> Result<Option<ReplyItem>, ErrorData> {
     Ok(Some(ReplyItem { id: p.id, text: p.text, image_path: p.image_path, ts: p.ts }))
 }
 
+/// 分段发送的段间间隔（保留：对服务端限速保险）
+const SEGMENT_GAP_MS: u64 = 1500;
+
+/// 真机 2026-12-23：`ret=-2 prepare failed` = **context_token 过期**，不是限速。
+/// 已知数据点：持续出站可续期到 ≥23 min，28 min 失败；静默阈值见 DESIGN §11。
+/// 重试无效，必须让收件人先发一条消息刷新 token。直接返回可操作的错误。
+const ERRCODE_TOKEN_EXPIRED: i64 = -2;
+
+async fn send_with_retry(client: &Client, to: &str, s: &str, token: &str, run_id: &str) -> Result<String, ErrorData> {
+    match client.send_text(to, s, token, &new_client_id(), run_id).await {
+        Ok(_) => Ok("ok".to_string()),
+        Err(crate::ilink::IlinkError::Api { ret, .. }) if ret == ERRCODE_TOKEN_EXPIRED => Err(ErrorData::internal_error(
+            "context_token 已过期。请先让用户给 bot 发一条任意消息刷新会话，再重试 notify。".to_string(),
+            None,
+        )),
+        Err(e) => Err(net_err(e)),
+    }
+}
+
 fn summarize(s: &str) -> String {
     let one: String = s.chars().take(40).collect();
     if s.chars().count() > 40 { format!("{one}…") } else { one }
@@ -203,8 +225,18 @@ fn net_err(e: crate::ilink::IlinkError) -> ErrorData {
     ErrorData::internal_error(format!("微信发送失败: {e}"), None)
 }
 
-#[tool_handler]
-impl ServerHandler for WeixinMcp {}
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for WeixinMcp {
+    /// rmcp 0.6.4 的 `#[tool_handler]` 不生成 `get_info`（宏展开确认），默认 ServerCapabilities 为空。
+    /// 严格的 MCP 客户端会因未声明 tools capability 而不调 tools/list——必须手写。
+    fn get_info(&self) -> rmcp::model::ServerInfo {
+        let mut info = rmcp::model::ServerInfo::default();
+        info.capabilities.tools = Some(rmcp::model::ToolsCapability { list_changed: None });
+        info.server_info.name = "weixin-mcp".into();
+        info.server_info.version = env!("CARGO_PKG_VERSION").into();
+        info
+    }
+}
 
 pub fn run_stdio() -> anyhow::Result<()> {
     store::init_logging(false)?;

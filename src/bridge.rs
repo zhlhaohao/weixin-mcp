@@ -49,6 +49,8 @@ where
     let cdn_base = crate::ilink::types::DEFAULT_CDN_BASE_URL.to_string();
 
     emit(BridgeEvent::Status(BridgeStatus::Connecting));
+    // 入口即写心跳：否则首个长轮询 hold 期间（≤35s）MCP 会误判守护未运行
+    store::update_state(|s| s.heartbeat_ms = now_ms())?;
     // 生命周期通知：最佳努力，不阻断
     if let Err(e) = client.notify_start().await {
         tracing::warn!("notifystart failed (ignored): {e}");

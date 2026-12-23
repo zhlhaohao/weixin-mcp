@@ -135,10 +135,17 @@ rmcp · qrcode · anyhow · tracing(+appender) · fd-lock · eframe/egui · tray
 
 GNU 工具链（`x86_64-pc-windows-gnu`），不依赖 MSVC。
 
-## 11. 验证顺序
+## 11. 验证记录
 
-1. `cargo test`：wiremock 模拟 8 种登录状态、`-14`、AES 往返、Markdown 过滤
-2. `weixin-mcp login` 真机扫码 → `poll` 收一条文本
-3. `--mcp` 用 MCP Inspector 调 4 工具；**验证不带 context_token 的 sendmessage 在微信端呈现**
-4. egui 托盘 + 面板
-5. doclens `mcp_client.py` 加 `builtin-weixin` 条目（有 exe 路径配置才挂）
+### 2026-12-23 真机验证（CLI login + GUI 扫码）
+
+| 问题 | 结论 |
+|---|---|
+| `confirmed.ilink_user_id` 是 bot 还是扫码者 | **扫码者**。实测 bot 自身 ID 形如 `xxx@im.bot`，`ilink_user_id` 形如 `xxx@im.wechat`，两者不同。§3 "owner = 扫码者" 成立 |
+| 入站消息链路 | ✅ owner 发"你好" → `getupdates` 收到 → `pending.jsonl` 落盘 → `events.jsonl` 记 `[来自 owner] 文本`（不记正文） |
+| `context_token` 缓存 | ✅ 首条入站后 `context_tokens.json` 持久化，后续 `sendmessage` 带上 |
+| **`ret=-2 prepare failed` 语义** | **= context_token 过期**，不是限速。时间线：用户 11:18 发消息 → 11:2x 发送成功 → 11:31 发送 `-2`（13 min）→ 11:36 用户再发 → 11:37 成功。重试无效，`notify` 直接返回"请让用户先发一条消息" |
+| token 有效期 | **约 15 分钟**（精确值见 token_probe 实验） |
+| `baseurl` | 与默认入口相同（`ilinkai.weixin.qq.com`），未触发 `scaned_but_redirect` |
+| 二维码 | 终端半块字符渲染（`weixin-mcp login`）与 GUI 24-bit BMP 渲染均可扫 |
+| 待验证 | 不带 `context_token` 的 `sendmessage` 在微信端呈现（已不阻塞——首条入站后必有 token）；5 分钟 TTL / 35s hold 与服务端是否一致（本次未触发过期） |
