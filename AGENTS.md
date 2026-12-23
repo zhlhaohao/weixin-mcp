@@ -60,6 +60,8 @@ src/
 - rustup **GNU** 工具链（`x86_64-pc-windows-gnu`），不是 MSVC——VS Build Tools 在本机 winget 装不上
 - 链接用 MSYS2 mingw64：`.cargo/config.toml` 指定 `C:/msys64/mingw64/bin/gcc.exe`
 - `windows-sys` / `parking_lot_core` 的 build script 要 `dlltool`——rustup self-contained 的那个在 Git Bash 下 `CreateProcess` 失败，必须用 MSYS2 的
+- **exe 图标嵌入**（build.rs + winres）：① ICO 路径必须绝对路径，否则 windres 在 build 目录找不到、静默产出空 `.rsrc`；② winres emit 的 `rustc-link-lib=static=resource` 经 cargo 1.100 传给 rustc 时末尾多一个反引号（`-l static=resource\``），链接器静默忽略——绕过法：`rustc-link-arg-bins` 直接喂 `resource.o`（路径改正斜杠，cargo 对含反斜杠的值会加反引号包裹）。验证：`objdump -h x.exe | grep rsrc` 看段大小
+- 改图标：改 `weixin.svg` → `python assets/gen_icons.py`（依赖 `pip install resvg-py`）→ 重新 build
 - Git Bash 里 cargo 不在 PATH，每条命令前 `export PATH="$HOME/.cargo/bin:/c/msys64/mingw64/bin:$PATH"`
 - `edition = "2024"`：`std::env::set_var` 是 `unsafe`，测试里用 `TEST_LOCK` 串行化
 
@@ -94,11 +96,15 @@ src/
 ### GUI 实现要点（已落地，nwg）
 
 - `native-windows-gui` 1.0.13，不用 derive 宏（已废弃）；GNU 工具链可编，**不需要 MSVC / WebView**
+- **DPI**：`set_dpi_awareness()` 让文字清晰，但尺寸**全部传逻辑值**——nwg 的 Window/控件 builder 内部已做 `physical_to_logical`，Font builder 内部已做 `logical_to_physical`，外层再乘 `scale_factor()` 会双重缩放（250% 屏上 560×720 被放大到占满屏）
+- 字号：nwg `Font.size` = LOGFONT nHeight 逻辑像素，默认 16 ≈ 12pt；UI 用 16、等宽消息流 15
 - 事件只绑顶层 `Window`（`full_bind_event_handler` 递归绑子控件）；托盘/菜单项不是 HWND，单独绑会 panic
 - 刷新由 `dispatch_thread_events_with_callback` 每轮驱动（`Timer` 不可绑定且 deprecated）
-- 托盘三色图标程序生成（手拼 ICO 容器），`tray.set_icon` 运行时切换
+- 托盘三态图标 `assets/icon_{online,warn,err}.ico`（由 `gen_icons.py` 从 `weixin.svg` 生成），`include_bytes!` 进 exe，`tray.set_icon` 运行时切换
 - 二维码 `qrcode` → 手拼 24-bit BMP → `Bitmap::builder().source_bin`，不经 WIC
 - `Label` 没有 `set_text_color`（颜色只在构造时 hook）——状态用文字 + 托盘图标表达
+- `TextBox`：`.flags()` **覆盖**默认集，必须显式带 `VISIBLE`（否则控件不显示）；多行文本用 `set_text_unix2dos`（Win32 EDIT 只认 CRLF）；去掉 `HSCROLL` 才自动换行
+- 事件只绑顶层 `Window`；刷新由 `dispatch_thread_events_with_callback` 每轮驱动
 - 后端线程：`Box::leak` 一个 `Backend { rt, shutdown: Mutex<Option<watch::Sender>> }`，登录流程 `&'static self`
 
 ## 提交约定
