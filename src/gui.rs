@@ -11,6 +11,11 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FreeConsole() -> i32;
+}
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, atomic::Ordering};
 use std::time::Duration;
@@ -757,6 +762,11 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
 }
 
 pub fn run() -> Result<()> {
+    // 双击 exe 弹黑窗口：本程序是控制台子系统，Windows 默认分配终端。
+    // 不能用 `#![windows_subsystem = "windows"]`——那会让 `mcp` 子命令失去 stdout（stdio 协议）。
+    // 运行时 FreeConsole：GUI 模式释放终端；login/poll/mcp 不调，保留 stdio。
+    unsafe { FreeConsole() };
+
     store::init_logging(true)?;
 
     let (tx_cmd, rx_cmd) = channel::<UiCmd>();
