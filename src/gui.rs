@@ -637,16 +637,17 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         state: RefCell::new(UiState::default()),
     };
 
-    // 图标：程序生成 32x32 圆点（手拼 ICO 容器），不依赖 .ico 资源文件
-    let icon_ok = make_icon_ico([40, 160, 60, 255]);
-    let icon_warn = make_icon_ico([220, 170, 0, 255]);
-    let icon_err = make_icon_ico([220, 50, 50, 255]);
-    nwg::Icon::builder().source_bin(Some(&icon_ok)).build(&mut app.icon)?;
-    nwg::Icon::builder().source_bin(Some(&icon_warn)).build(&mut app.icon_warn)?;
-    nwg::Icon::builder().source_bin(Some(&icon_err)).build(&mut app.icon_err)?;
+    // 图标：assets/ 由 assets/gen_icons.py 从 weixin.svg 生成（改 svg 后重跑脚本）
+    const ICON_ONLINE: &[u8] = include_bytes!("../assets/icon_online.ico");
+    const ICON_WARN: &[u8] = include_bytes!("../assets/icon_warn.ico");
+    const ICON_ERR: &[u8] = include_bytes!("../assets/icon_err.ico");
+    nwg::Icon::builder().source_bin(Some(ICON_ONLINE)).build(&mut app.icon)?;
+    nwg::Icon::builder().source_bin(Some(ICON_WARN)).build(&mut app.icon_warn)?;
+    nwg::Icon::builder().source_bin(Some(ICON_ERR)).build(&mut app.icon_err)?;
 
     nwg::Window::builder()
         .title("weixin-mcp")
+        .icon(Some(&app.icon))
         .size(sz(WIN_W, WIN_H))
         .center(true)
         .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::MINIMIZE_BOX | nwg::WindowFlags::SYS_MENU)
@@ -755,55 +756,6 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
     Ok(ui)
 }
 
-/// 生成 .ico 格式字节（32x32 单层，BGRA）——nwg Icon::builder source_bin 要 ICO 容器
-fn make_icon_ico(rgb: [u8; 4]) -> Vec<u8> {
-    let (w, h) = (32u16, 32u16);
-    let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
-    let cx = 15.5;
-    let cy = 15.5;
-    for y in 0..h {
-        for x in 0..w {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let inside = dx * dx + dy * dy <= 13.0 * 13.0;
-            let i = ((y as usize) * (w as usize) + (x as usize)) * 4;
-            if inside {
-                px[i] = rgb[2];
-                px[i + 1] = rgb[1];
-                px[i + 2] = rgb[0];
-                px[i + 3] = rgb[3];
-            }
-        }
-    }
-    // ICO 容器：header + dir + BITMAPINFOHEADER + XOR + AND mask
-    let bmp_size = 40 + px.len() + (w as usize * h as usize / 8);
-    let mut ico = Vec::with_capacity(6 + 16 + bmp_size);
-    ico.extend_from_slice(&[0, 0]); // reserved
-    ico.extend_from_slice(&1u16.to_le_bytes()); // type icon
-    ico.extend_from_slice(&1u16.to_le_bytes()); // count
-    ico.push(w as u8);
-    ico.push(h as u8);
-    ico.extend_from_slice(&[0, 0]); // colors, reserved
-    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
-    ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
-    ico.extend_from_slice(&(bmp_size as u32).to_le_bytes());
-    ico.extend_from_slice(&22u32.to_le_bytes()); // offset
-    // BITMAPINFOHEADER（高度 = 2 倍：XOR + AND）
-    ico.extend_from_slice(&40u32.to_le_bytes());
-    ico.extend_from_slice(&(w as i32).to_le_bytes());
-    ico.extend_from_slice(&((h as i32) * 2).to_le_bytes());
-    ico.extend_from_slice(&1u16.to_le_bytes());
-    ico.extend_from_slice(&32u16.to_le_bytes());
-    ico.extend_from_slice(&[0u8; 24]);
-    // XOR：自底向上 BGRA
-    for row in px.chunks(w as usize * 4).rev() {
-        ico.extend_from_slice(row);
-    }
-    // AND mask：全 0（不透明由 alpha 决定）
-    ico.extend_from_slice(&vec![0u8; w as usize * h as usize / 8]);
-    ico
-}
-
 pub fn run() -> Result<()> {
     store::init_logging(true)?;
 
@@ -871,20 +823,4 @@ mod tests {
         assert_eq!(bmp[row_y1 + 4 * 3], 0xFF, "light module (1,0) @ x=4");
     }
 
-    #[test]
-    fn ico_header_valid() {
-        let ico = make_icon_ico([1, 2, 3, 255]);
-        assert_eq!(&ico[4..6], &1u16.to_le_bytes());
-        assert_eq!(ico[6], 32);
-        assert_eq!(ico[7], 32);
-        assert_eq!(u16::from_le_bytes([ico[12], ico[13]]), 32); // bpp
-        // XOR 区行序自底向上：第 16 行（y=15）中心像素 x=15 在圆内 → 绿
-        let xor = 22 + 40;
-        let row15 = xor + 15 * (32 * 4);
-        let px = row15 + 15 * 4;
-        assert_eq!(ico[px], 3); // B
-        assert_eq!(ico[px + 1], 2); // G
-        assert_eq!(ico[px + 2], 1); // R
-        assert_eq!(ico[px + 3], 255); // A
-    }
 }
