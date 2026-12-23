@@ -1,0 +1,57 @@
+2026-12-23 09:43:26,250 | INFO | ================================================== Runtime Started ==================================================
+2026-12-23 09:43:26,272 | INFO | ================================================== Runtime Started ==================================================
+2026-12-23 09:43:27,476 | INFO | CortexConfig loaded
+2026-12-23 09:43:27,534 | INFO | Building indexes for 3 file(s) (concurrency=16)...
+2026-12-23 09:43:28,009 | INFO | Registered 14 ghost row(s) (metadata-only)
+2026-12-23 09:43:28,017 | INFO | IndexManager initialized: 3 documents (DB count)
+2026-12-23 09:43:28,021 | INFO | runtime instance registered: port=8001 workdir=C:\Users\lianghao\github\weixin-mcp
+2026-12-23 09:43:28,025 | INFO | 文件监控：启动审计已完成，跳过启动增量扫描 + 基线遍历
+2026-12-23 09:43:28,025 | INFO | FileWatcher started for C:\Users\lianghao\github\weixin-mcp
+2026-12-23 09:43:28,031 | INFO | VisionWorker started (poll=5.0s)
+2026-12-23 09:43:28,031 | INFO | VisionWorker started for C:\Users\lianghao\github\weixin-mcp
+2026-12-23 09:43:28,037 | INFO | DiaryWorker started (daily at 00:05)
+2026-12-23 09:43:28,038 | INFO | DiaryWorker started for C:\Users\lianghao\github\weixin-mcp
+2026-12-23 09:43:28,038 | INFO | Git sync disabled by config (sync_enabled=False)
+2026-12-23 09:43:28,183 | INFO | ================================================== Runtime Started ==================================================
+2026-12-23 09:43:28,290 | INFO | [tools] 外部访问门禁已启用（gui_mode）
+2026-12-23 09:43:28,290 | INFO | CortexAgent initialized
+2026-12-23 09:43:28,627 | INFO | MCP client manager started
+2026-12-23 09:43:28,628 | INFO | AutomationWorker started
+2026-12-23 09:43:28,661 | INFO | [mcp-client] runtime 工具表已同步（MCP 工具 0 个）
+2026-12-23 09:43:28,662 | ERROR | sessions.db failed to open (corrupt?): C:\Users\lianghao\github\weixin-mcp\.doclens\sessions.db
+Traceback (most recent call last):
+  File "C:\Users\lianghao\AppData\Local\Programs\Python\Python313\Lib\site-packages\doclens\web_v2\deps.py", line 241, in get_sessions_store
+    store = SessionsStore(db_path)
+  File "C:\Users\lianghao\AppData\Local\Programs\Python\Python313\Lib\site-packages\doclens\web_v2\sessions_store.py", line 1055, in __init__
+    super().__init__(_SessionDB(db_path))
+                     ~~~~~~~~~~^^^^^^^^^
+  File "C:\Users\lianghao\AppData\Local\Programs\Python\Python313\Lib\site-packages\doclens\web_v2\sessions_store.py", line 367, in __init__
+    self._init_schema()
+    ~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\lianghao\AppData\Local\Programs\Python\Python313\Lib\site-packages\doclens\web_v2\sessions_store.py", line 396, in _init_schema
+    with self._conn() as conn:
+         ~~~~~~~~~~^^
+  File "C:\Users\lianghao\AppData\Local\Programs\Python\Python313\Lib\contextlib.py", line 141, in __enter__
+    return next(self.gen)
+  File "C:\Users\lianghao\AppData\Local\Programs\Python\Python313\Lib\site-packages\doclens\web_v2\sessions_store.py", line 382, in _conn
+    conn.execute("PRAGMA journal_mode=WAL;")
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+sqlite3.OperationalError: database is locked
+2026-12-23 09:43:28,668 | WARNING | mark interrupted assignments failed: database is locked
+2026-12-23 09:43:29,126 | INFO | HTTP Request: POST https://api.anysearch.com/mcp "HTTP/1.1 200 OK"
+2026-12-23 09:43:29,350 | INFO | HTTP Request: POST https://api.anysearch.com/mcp "HTTP/1.1 202 Accepted"
+2026-12-23 09:43:29,504 | INFO | [mcp-client] 已连接 arxiv（stdio），注册 5 个工具
+2026-12-23 09:43:29,505 | INFO | [mcp-client] runtime 工具表已同步（MCP 工具 5 个）
+2026-12-23 09:43:29,521 | INFO | [mcp-client] 已连接 jimeng（stdio），注册 1 个工具
+2026-12-23 09:43:29,521 | INFO | [mcp-client] runtime 工具表已同步（MCP 工具 6 个）
+2026-12-23 09:43:29,545 | INFO | [mcp-client] 已连接 mailer（stdio），注册 1 个工具
+2026-12-23 09:43:29,545 | INFO | [mcp-client] runtime 工具表已同步（MCP 工具 7 个）
+2026-12-23 09:43:29,594 | INFO | sessions.db backup created (startup): sessions-20261223T014329Z.db (90112 bytes)
+2026-12-23 09:43:29,652 | INFO | HTTP Request: POST https://api.anysearch.com/mcp "HTTP/1.1 200 OK"
+2026-12-23 09:43:29,662 | INFO | [mcp-client] 已连接 anysearch（http），注册 5 个工具
+2026-12-23 09:43:29,662 | INFO | [mcp-client] runtime 工具表已同步（MCP 工具 12 个）
+2026-12-23 09:43:29,689 | INFO | HTTP Request: POST https://mcp.context7.com/mcp "HTTP/1.1 200 OK"
+2026-12-23 09:43:30,517 | INFO | HTTP Request: POST https://mcp.context7.com/mcp "HTTP/1.1 202 Accepted"
+2026-12-23 09:43:31,312 | INFO | HTTP Request: POST https://mcp.context7.com/mcp "HTTP/1.1 200 OK"
+2026-12-23 09:43:31,313 | INFO | [mcp-client] 已连接 context7（http），注册 2 个工具
+2026-12-23 09:43:31,313 | INFO | [mcp-client] runtime 工具表已同步（MCP 工具 14 个）

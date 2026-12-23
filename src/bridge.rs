@@ -274,21 +274,21 @@ fn print_qr_terminal(content: &str) {
         }
     };
     let m = code.to_colors();
-    let w = code.width();
+    let w = code.width() as i64;
     // 每行两个模块拼成一个半块字符；加 1 模块静区
-    let quiet = 1;
-    let full_w = w + quiet * 2;
-    let get = |x: usize, y: usize| -> bool {
+    let quiet: i64 = 1;
+    let get = |x: i64, y: i64| -> bool {
         if x < quiet || y < quiet || x >= quiet + w || y >= quiet + w {
             return false; // 静区白
         }
-        matches!(m[y * w + x], qrcode::Color::Dark)
+        matches!(m[(y - quiet) as usize * w as usize + (x - quiet) as usize], qrcode::Color::Dark)
     };
-    for y in (0..full_w).step_by(2) {
-        let mut line = String::with_capacity(full_w);
-        for x in 0..full_w {
+    let full = w + quiet * 2;
+    for y in (0..full).step_by(2) {
+        let mut line = String::with_capacity(full as usize);
+        for x in 0..full {
             let top = get(x, y);
-            let bottom = y + 1 < full_w && get(x, y + 1);
+            let bottom = y + 1 < full && get(x, y + 1);
             line.push(match (top, bottom) {
                 (false, false) => ' ',
                 (true, false) => '▀',

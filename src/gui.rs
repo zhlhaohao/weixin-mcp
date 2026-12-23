@@ -1,7 +1,874 @@
-//! egui 托盘 + 主窗口（见 DESIGN §7）。
+//! Win32 原生 GUI（native-windows-gui）：托盘常驻 + 主窗口（状态卡 / 二维码 / 消息流 / 设置）。
 //!
-//! 阶段 4 实现；当前为桩，让 CLI / MCP 路径先跑通。
+//! 为什么是 nwg 不是 egui：egui 在 Windows 下 `ViewportCommand::Visible(false)` 后
+//! `Visible(true)` 不生效（emilk/egui#3655），托盘恢复不了窗口；nwg 直接走 Win32
+//! `ShowWindow`，且 GNU 工具链可编、不需要 MSVC / WebView。
+//!
+//! 线程模型：
+//! - 主线程：Win32 消息循环 `dispatch_thread_events_with_callback`，每轮 drain 后端通道
+//! - 后台线程：tokio runtime，跑 `bridge::run`（长轮询）或登录状态机
+//! - 通信：`std::sync::mpsc`（后端 → UI 事件；UI → 后端命令）
 
-pub fn run() -> anyhow::Result<()> {
-    anyhow::bail!("GUI 尚未实现：请先用 `weixin-mcp login` + `weixin-mcp poll`，或 `--mcp`")
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, atomic::Ordering};
+use std::time::Duration;
+
+use anyhow::Result;
+use native_windows_gui as nwg;
+
+use crate::bridge::{self, BridgeEvent, BridgeStatus};
+use crate::ilink::{LoginSession, LoginStep};
+use crate::store;
+
+// ---------- 二维码 → BMP（纯函数，可单测） ----------
+
+/// 把二维码矩阵渲染成 BMP 文件字节（24-bit，底部起行，Win32 原生可读，不经 WIC）。
+/// `module_px`：每个二维码模块的像素数；`quiet_px`：静区像素数。
+pub fn qr_matrix_to_bmp(dark: &[bool], width: usize, module_px: usize, quiet_px: usize) -> Vec<u8> {
+    let dim = (width * module_px) + quiet_px * 2;
+    let row_size = (dim * 3 + 3) & !3; // 4 字节对齐
+    let data_size = row_size * dim;
+    let mut buf = Vec::with_capacity(54 + data_size);
+    // BITMAPFILEHEADER
+    buf.extend_from_slice(b"BM");
+    buf.extend_from_slice(&((54 + data_size) as u32).to_le_bytes());
+    buf.extend_from_slice(&[0; 4]);
+    buf.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER
+    buf.extend_from_slice(&40u32.to_le_bytes());
+    buf.extend_from_slice(&(dim as i32).to_le_bytes());
+    buf.extend_from_slice(&(dim as i32).to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&24u16.to_le_bytes());
+    buf.extend_from_slice(&[0; 24]); // compression, image size, ppm, colors
+    // 像素：自底向上
+    let is_dark = |x: usize, y: usize| -> bool {
+        let mx = x.wrapping_sub(quiet_px) / module_px;
+        let my = y.wrapping_sub(quiet_px) / module_px;
+        x >= quiet_px && y >= quiet_px && x < quiet_px + width * module_px && y < quiet_px + width * module_px && dark[my * width + mx]
+    };
+    let mut row = vec![0u8; row_size];
+    for y in (0..dim).rev() {
+        for x in 0..dim {
+            let v = if is_dark(x, y) { 0u8 } else { 0xFFu8 };
+            let off = x * 3;
+            row[off] = v;
+            row[off + 1] = v;
+            row[off + 2] = v;
+        }
+        buf.extend_from_slice(&row);
+    }
+    buf
+}
+
+/// 生成二维码 BMP：`content` 是要编码的 URL
+pub fn qr_bmp(content: &str) -> Result<Vec<u8>> {
+    let code = qrcode::QrCode::new(content.as_bytes())?;
+    let colors = code.to_colors();
+    let w = code.width();
+    let dark: Vec<bool> = colors.iter().map(|c| matches!(c, qrcode::Color::Dark)).collect();
+    Ok(qr_matrix_to_bmp(&dark, w, 6, 3))
+}
+
+// ---------- UI ↔ 后端 通道 ----------
+
+/// 后端 → UI
+enum UiEvent {
+    Bridge(BridgeEvent),
+    Login(LoginStep),
+    LoginError(String),
+    LoginSessionStarted(String), // qrcode_img_content
+    Exited,
+}
+
+/// UI → 后端
+#[derive(Clone)]
+enum UiCmd {
+    StartLogin,
+    SubmitVerifyCode(String),
+    CancelLogin,
+    StopBridge,
+}
+
+// ---------- UI 状态 ----------
+
+#[derive(Default)]
+struct UiState {
+    last_events_len: usize,
+    last_status: Option<BridgeStatus>,
+}
+
+// ---------- nwg 控件树 ----------
+
+struct App {
+    window: nwg::Window,
+    icon: nwg::Icon,
+    icon_warn: nwg::Icon,
+    icon_err: nwg::Icon,
+    tray: nwg::TrayNotification,
+    tray_menu: nwg::Menu,
+    tray_show: nwg::MenuItem,
+    tray_relogin: nwg::MenuItem,
+    tray_exit: nwg::MenuItem,
+
+    // 状态区
+    lbl_title: nwg::Label,
+    lbl_status: nwg::Label,
+    lbl_owner: nwg::Label,
+    btn_login: nwg::Button,
+    btn_reset_owner: nwg::Button,
+    btn_logs: nwg::Button,
+    chk_autostart: nwg::CheckBox,
+
+    // 登录区
+    frame_login: nwg::Frame,
+    img_qr: nwg::ImageFrame,
+    bmp_qr: RefCell<Option<nwg::Bitmap>>,
+    lbl_login_hint: nwg::Label,
+    txt_verify: nwg::TextBox,
+    btn_verify: nwg::Button,
+    btn_cancel_login: nwg::Button,
+
+    // 消息流
+    lbl_events: nwg::Label,
+    txt_events: nwg::TextBox,
+    btn_clear_view: nwg::Button,
+
+    timer: nwg::Timer,
+
+    // 通道
+    tx_cmd: Sender<UiCmd>,
+    rx_event: Receiver<UiEvent>,
+    state: RefCell<UiState>,
+}
+
+struct AppUi {
+    inner: Rc<App>,
+    handler: RefCell<Vec<nwg::EventHandler>>,
+}
+
+impl Drop for AppUi {
+    fn drop(&mut self) {
+        for h in self.handler.borrow_mut().drain(..) {
+            nwg::unbind_event_handler(&h);
+        }
+    }
+}
+
+impl std::ops::Deref for AppUi {
+    type Target = App;
+    fn deref(&self) -> &App {
+        &self.inner
+    }
+}
+
+// ---------- 事件处理 ----------
+
+fn on_event(app: &App, evt: nwg::Event, evt_data: &nwg::EventData, handle: &nwg::ControlHandle) {
+    use nwg::Event as E;
+    match evt {
+        E::OnWindowClose => {
+            if handle == &app.window.handle {
+                // 关窗 = 隐藏到托盘
+                app.window.set_visible(false);
+            }
+        }
+        E::OnContextMenu => {
+            if handle == &app.tray.handle {
+                let (x, y) = nwg::GlobalCursor::position();
+                app.tray_menu.popup(x, y);
+            }
+        }
+        E::OnMousePress(nwg::MousePressEvent::MousePressLeftUp) => {
+            if handle == &app.tray.handle {
+                app.window.set_visible(true);
+                app.window.set_focus();
+            }
+        }
+        E::OnMenuItemSelected => {
+            if handle == &app.tray_show.handle {
+                app.window.set_visible(true);
+                app.window.set_focus();
+            } else if handle == &app.tray_relogin.handle {
+                app.window.set_visible(true);
+                app.window.set_focus();
+                let _ = app.tx_cmd.send(UiCmd::StartLogin);
+            } else if handle == &app.tray_exit.handle {
+                let _ = app.tx_cmd.send(UiCmd::StopBridge);
+                nwg::stop_thread_dispatch();
+            }
+        }
+        E::OnButtonClick => {
+            if handle == &app.btn_login.handle {
+                let _ = app.tx_cmd.send(UiCmd::StartLogin);
+            } else if handle == &app.btn_reset_owner.handle {
+                let params = nwg::MessageParams {
+                    title: "重置主人",
+                    content: "清空 owner 与 context_token？下次扫码重新绑定。",
+                    buttons: nwg::MessageButtons::YesNo,
+                    icons: nwg::MessageIcons::Question,
+                };
+                if nwg::modal_message(&app.window, &params) == nwg::MessageChoice::Yes {
+                    let _ = store::update_state(|s| {
+                        s.owner_id.clear();
+                    });
+                    let _ = store::update_tokens(|t| t.clear());
+                    refresh_static(app);
+                }
+            } else if handle == &app.btn_logs.handle {
+                if let Ok(d) = store::logs_dir() {
+                    let _ = std::fs::create_dir_all(&d);
+                    let _ = std::process::Command::new("explorer").arg(&d).spawn();
+                }
+            } else if handle == &app.btn_verify.handle {
+                let code = app.txt_verify.text();
+                if !code.trim().is_empty() {
+                    let _ = app.tx_cmd.send(UiCmd::SubmitVerifyCode(code.trim().to_string()));
+                }
+            } else if handle == &app.btn_cancel_login.handle {
+                let _ = app.tx_cmd.send(UiCmd::CancelLogin);
+            } else if handle == &app.btn_clear_view.handle {
+                app.state.borrow_mut().last_events_len = 0;
+                app.txt_events.set_text("");
+            } else if handle == &app.chk_autostart.handle {
+                let on = app.chk_autostart.check_state() == nwg::CheckBoxState::Checked;
+                if let Err(e) = set_autostart(on) {
+                    let _ = nwg::modal_info_message(&app.window, "开机自启", &format!("设置失败：{e}"));
+                }
+            }
+        }
+        E::OnTimerTick => {
+            refresh_events(app);
+        }
+        _ => {}
+    }
+    let _ = evt_data;
+}
+
+fn refresh_static(app: &App) {
+    let st = store::read_state().unwrap_or_default();
+    let owner = if st.owner_id.is_empty() { "未绑定".to_string() } else { st.owner_id.clone() };
+    let login = if st.logged_in() { "已登录" } else { "未登录" };
+    app.lbl_owner.set_text(&format!("账号：{login}    主人：{owner}"));
+}
+
+fn refresh_events(app: &App) {
+    // drain 后端通道
+    let mut status_changed = false;
+    loop {
+        match app.rx_event.try_recv() {
+            Ok(UiEvent::Bridge(BridgeEvent::Status(s))) => {
+                app.state.borrow_mut().last_status = Some(s);
+                status_changed = true;
+            }
+            Ok(UiEvent::Bridge(BridgeEvent::Inbound { .. })) => { /* events.jsonl 会体现 */ }
+            Ok(UiEvent::Bridge(BridgeEvent::Error(e))) => {
+                app.lbl_status.set_text(&format!("错误：{e}"));
+            }
+            Ok(UiEvent::Login(step)) => handle_login_step(app, step),
+            Ok(UiEvent::LoginError(e)) => {
+                app.lbl_login_hint.set_text(&format!("登录失败：{e}"));
+            }
+            Ok(UiEvent::LoginSessionStarted(url)) => {
+                match qr_bmp(&url) {
+                    Ok(bytes) => {
+                        let mut bmp = nwg::Bitmap::default();
+                        if nwg::Bitmap::builder().source_bin(Some(&bytes)).build(&mut bmp).is_ok() {
+                            *app.bmp_qr.borrow_mut() = Some(bmp);
+                        }
+                    }
+                    Err(e) => tracing::warn!("qr_bmp failed: {e}"),
+                }
+                if let Some(b) = app.bmp_qr.borrow().as_ref() {
+                    app.img_qr.set_bitmap(Some(b));
+                }
+                app.lbl_login_hint.set_text("请用微信扫码（bot 微信号）");
+                app.txt_verify.set_visible(false);
+                app.btn_verify.set_visible(false);
+                app.frame_login.set_visible(true);
+                app.window.set_visible(true);
+            }
+            Ok(UiEvent::Exited) => {
+                nwg::stop_thread_dispatch();
+                return;
+            }
+            Err(_) => break,
+        }
+    }
+
+    if status_changed {
+        let s = app.state.borrow().last_status.clone();
+        if let Some(s) = s {
+            let (label, icon, tip) = match &s {
+                BridgeStatus::Online { .. } => ("● 在线", &app.icon, "weixin-mcp：在线"),
+                BridgeStatus::Connecting => ("● 连接中…", &app.icon_warn, "weixin-mcp：连接中"),
+                BridgeStatus::Backoff { .. } => ("● 重试中", &app.icon_warn, "weixin-mcp：网络重试"),
+                BridgeStatus::StaleToken => ("● 登录失效，请重新扫码", &app.icon_err, "weixin-mcp：登录失效"),
+                BridgeStatus::NotLoggedIn => ("● 未登录", &app.icon_warn, "weixin-mcp：未登录"),
+            };
+            app.lbl_status.set_text(label);
+            app.tray.set_icon(icon);
+            let _ = app.tray.set_tip(tip);
+            if matches!(s, BridgeStatus::StaleToken) {
+                let _ = app.tray.show("登录已失效", Some("请打开 weixin-mcp 重新扫码"), Some(nwg::TrayNotificationFlags::USER_ICON), Some(&app.icon));
+            }
+        }
+    }
+
+    // 消息流：tail events.jsonl（每 tick 读一次，文件小）
+    if let Ok(evs) = store::read_recent_events(200) {
+        if evs.len() != app.state.borrow().last_events_len {
+            app.state.borrow_mut().last_events_len = evs.len();
+            let mut s = String::new();
+            for e in &evs {
+                let t = chrono::DateTime::from_timestamp_millis(e.ts as i64).map(|d| d.format("%H:%M:%S").to_string()).unwrap_or_default();
+                let arrow = if e.dir == "in" { "←" } else { "→" };
+                s.push_str(&format!("{t}  {arrow}  {}", e.summary));
+                if !e.status.is_empty() {
+                    s.push_str(&format!("  [{}]", e.status));
+                }
+                s.push('\n');
+            }
+            app.txt_events.set_text(&s);
+        }
+    }
+}
+
+// ---------- 后端线程：守护启停 + 登录流程 ----------
+//
+// - `Backend` 持有 tokio runtime、当前守护的 shutdown 发送端、UI 通道
+// - 守护启停：`stop_bridge()` / `start_bridge()`，每次 start 都新建 watch 通道
+// - 登录流程 `run_login_flow` 在 runtime 上 spawn，Confirmed 后自己写 state 并调 start_bridge
+// - UI 通过 mpsc 发 UiCmd，本线程在 `rx_cmd.recv()` 上阻塞等待（tokio 任务在 runtime 线程池跑）
+
+fn handle_login_step(app: &App, step: LoginStep) {
+    match step {
+        LoginStep::Wait => {}
+        LoginStep::Scanned => app.lbl_login_hint.set_text("已扫码，请在手机上确认"),
+        LoginStep::NeedVerifyCode => {
+            app.lbl_login_hint.set_text("请输入微信显示的数字验证码");
+            app.txt_verify.set_text("");
+            app.txt_verify.set_visible(true);
+            app.btn_verify.set_visible(true);
+            app.btn_cancel_login.set_visible(true);
+        }
+        LoginStep::VerifyCodeBlocked => app.lbl_login_hint.set_text("验证码错误次数过多，已刷新二维码"),
+        LoginStep::Expired => app.lbl_login_hint.set_text("二维码已过期，已刷新"),
+        LoginStep::Redirect { .. } => {}
+        LoginStep::AlreadyBound => app.lbl_login_hint.set_text("该账号已绑定本机，沿用本地登录态"),
+        LoginStep::Denied => {
+            app.lbl_login_hint.set_text("已取消登录");
+        }
+        LoginStep::Confirmed(_) => {
+            // state 已由后端写入；UI 只刷新
+            app.frame_login.set_visible(false);
+            refresh_static(app);
+        }
+    }
+}
+
+// ---------- 后端 ----------
+
+static VERIFY_CODE_SLOT: Mutex<Option<String>> = Mutex::new(None);
+static LOGIN_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct Backend {
+    rt: tokio::runtime::Runtime,
+    tx_event: Sender<UiEvent>,
+    shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+}
+
+impl Backend {
+    fn stop_bridge(&self) {
+        if let Some(tx) = self.shutdown.lock().unwrap().take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    fn start_bridge(&self) {
+        self.stop_bridge();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        *self.shutdown.lock().unwrap() = Some(tx);
+        let tx_ev = self.tx_event.clone();
+        self.rt.spawn(async move {
+            let mut last_status: Option<BridgeStatus> = None;
+            let rx = rx;
+            let result = bridge::run(rx.clone(), move |ev| {
+                if let BridgeEvent::Status(s) = &ev {
+                    if last_status.as_ref() == Some(s) {
+                        return;
+                    }
+                    last_status = Some(s.clone());
+                }
+                let _ = tx_ev.send(UiEvent::Bridge(ev));
+            })
+            .await;
+            if let Err(e) = result {
+                tracing::error!("bridge exited: {e}");
+            }
+        });
+    }
+
+    /// 登录流程：申请二维码 → 推 UI 显示 → 轮询状态 → 验证码 → 写 state → 起守护
+    async fn run_login_flow(&'static self) -> Result<()> {
+        LOGIN_CANCEL.store(false, Ordering::SeqCst);
+        VERIFY_CODE_SLOT.lock().unwrap().take();
+
+        let existing = store::read_state()?.login.map(|l| l.bot_token).unwrap_or_default();
+        let mut sess = LoginSession::begin(vec![existing.clone()]).await?;
+        let _ = self.tx_event.send(UiEvent::LoginSessionStarted(sess.qrcode_img_content.clone()));
+
+        let mut verify = String::new();
+        let mut refreshes = 0u32;
+        let mut need_verify_sent = false;
+        loop {
+            if LOGIN_CANCEL.load(Ordering::SeqCst) {
+                let _ = self.tx_event.send(UiEvent::Login(LoginStep::Denied));
+                return Ok(());
+            }
+            if sess.expired_locally() {
+                if refreshes >= 3 {
+                    anyhow::bail!("二维码多次过期，请重试");
+                }
+                refreshes += 1;
+                sess = LoginSession::begin(vec![existing.clone()]).await?;
+                let _ = self.tx_event.send(UiEvent::LoginSessionStarted(sess.qrcode_img_content.clone()));
+                verify.clear();
+                need_verify_sent = false;
+            }
+            if let Some(code) = VERIFY_CODE_SLOT.lock().unwrap().take() {
+                verify = code;
+                need_verify_sent = false;
+            }
+            match sess.poll(&verify).await? {
+                LoginStep::Wait => {}
+                LoginStep::Scanned => {
+                    let _ = self.tx_event.send(UiEvent::Login(LoginStep::Scanned));
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                LoginStep::NeedVerifyCode => {
+                    if !need_verify_sent {
+                        let _ = self.tx_event.send(UiEvent::Login(LoginStep::NeedVerifyCode));
+                        need_verify_sent = true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                LoginStep::VerifyCodeBlocked => {
+                    refreshes += 1;
+                    if refreshes > 3 {
+                        anyhow::bail!("验证码错误次数过多");
+                    }
+                    let _ = self.tx_event.send(UiEvent::Login(LoginStep::VerifyCodeBlocked));
+                    sess = LoginSession::begin(vec![existing.clone()]).await?;
+                    let _ = self.tx_event.send(UiEvent::LoginSessionStarted(sess.qrcode_img_content.clone()));
+                    verify.clear();
+                }
+                LoginStep::Expired => {
+                    sess = LoginSession::begin(vec![existing.clone()]).await?;
+                    let _ = self.tx_event.send(UiEvent::LoginSessionStarted(sess.qrcode_img_content.clone()));
+                }
+                LoginStep::Redirect { .. } => {}
+                LoginStep::AlreadyBound => {
+                    if existing.is_empty() {
+                        sess = LoginSession::begin(vec![]).await?;
+                        let _ = self.tx_event.send(UiEvent::LoginSessionStarted(sess.qrcode_img_content.clone()));
+                    } else {
+                        let st = store::read_state()?.login.expect("existing");
+                        let _ = self.tx_event.send(UiEvent::Login(LoginStep::Confirmed(st)));
+                        self.start_bridge();
+                        return Ok(());
+                    }
+                }
+                LoginStep::Denied => {
+                    let _ = self.tx_event.send(UiEvent::Login(LoginStep::Denied));
+                    return Ok(());
+                }
+                LoginStep::Confirmed(state) => {
+                    let owner = state.ilink_user_id.clone();
+                    store::update_state(|s| {
+                        s.login = Some(state.clone());
+                        s.owner_id = owner.clone();
+                        s.sync_buf.clear();
+                        s.heartbeat_ms = 0;
+                    })?;
+                    store::update_tokens(|t| t.clear())?;
+                    let _ = self.tx_event.send(UiEvent::Login(LoginStep::Confirmed(state)));
+                    self.start_bridge();
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+fn spawn_backend(tx_event: Sender<UiEvent>, rx_cmd: Receiver<UiCmd>) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let backend: &'static Backend = Box::leak(Box::new(Backend { rt, tx_event, shutdown: Mutex::new(None) }));
+
+    // 启动时：已登录则起守护
+    if store::read_state().map(|s| s.logged_in()).unwrap_or(false) {
+        backend.start_bridge();
+    }
+
+    std::thread::Builder::new().name("weixin-backend".into()).spawn(move || {
+        while let Ok(cmd) = rx_cmd.recv() {
+            match cmd {
+                UiCmd::StartLogin => {
+                    backend.stop_bridge();
+                    let b = backend;
+                    backend.rt.spawn(async move {
+                        if let Err(e) = b.run_login_flow().await {
+                            let _ = b.tx_event.send(UiEvent::LoginError(e.to_string()));
+                        }
+                    });
+                }
+                UiCmd::SubmitVerifyCode(code) => {
+                    *VERIFY_CODE_SLOT.lock().unwrap() = Some(code);
+                }
+                UiCmd::CancelLogin => LOGIN_CANCEL.store(true, Ordering::SeqCst),
+                UiCmd::StopBridge => {
+                    backend.stop_bridge();
+                    let _ = backend.tx_event.send(UiEvent::Exited);
+                    break;
+                }
+            }
+        }
+    })?;
+    Ok(())
+}
+
+// ---------- 自启动 ----------
+
+fn autostart_enabled() -> bool {
+    use winreg::enums::*;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(run) = hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run") else { return false };
+    run.get_value::<String, _>("weixin-mcp").is_ok()
+}
+
+fn set_autostart(on: bool) -> Result<()> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (run, _) = hkcu.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")?;
+    if on {
+        let exe = std::env::current_exe()?;
+        run.set_value("weixin-mcp", &format!("\"{}\"", exe.to_string_lossy()))?;
+    } else {
+        let _ = run.delete_value("weixin-mcp");
+    }
+    Ok(())
+}
+
+// ---------- 构建 UI ----------
+
+fn build_font() -> nwg::Font {
+    // 中文字体：系统 UI 字体（微软雅黑），不打包
+    let mut f = nwg::Font::default();
+    let _ = nwg::Font::builder().family("Microsoft YaHei UI").size(15).build(&mut f);
+    f
+}
+
+fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi> {
+    let mut app = App {
+        window: Default::default(),
+        icon: Default::default(),
+        icon_warn: Default::default(),
+        icon_err: Default::default(),
+        tray: Default::default(),
+        tray_menu: Default::default(),
+        tray_show: Default::default(),
+        tray_relogin: Default::default(),
+        tray_exit: Default::default(),
+        lbl_title: Default::default(),
+        lbl_status: Default::default(),
+        lbl_owner: Default::default(),
+        btn_login: Default::default(),
+        btn_reset_owner: Default::default(),
+        btn_logs: Default::default(),
+        chk_autostart: Default::default(),
+        frame_login: Default::default(),
+        img_qr: Default::default(),
+        bmp_qr: RefCell::new(None),
+        lbl_login_hint: Default::default(),
+        txt_verify: Default::default(),
+        btn_verify: Default::default(),
+        btn_cancel_login: Default::default(),
+        lbl_events: Default::default(),
+        txt_events: Default::default(),
+        btn_clear_view: Default::default(),
+        timer: Default::default(),
+        tx_cmd,
+        rx_event,
+        state: RefCell::new(UiState::default()),
+    };
+
+
+    // 图标：程序生成一个 32x32 绿色圆点（不依赖 .ico 资源文件）
+    let icon_ok = make_icon_ico([40, 160, 60, 255]);
+    let icon_warn = make_icon_ico([220, 170, 0, 255]);
+    let icon_err = make_icon_ico([220, 50, 50, 255]);
+    nwg::Icon::builder().source_bin(Some(&icon_ok)).build(&mut app.icon)?;
+    nwg::Icon::builder().source_bin(Some(&icon_warn)).build(&mut app.icon_warn)?;
+    nwg::Icon::builder().source_bin(Some(&icon_err)).build(&mut app.icon_err)?;
+
+    nwg::Window::builder()
+        .title("weixin-mcp")
+        .size((520, 680))
+        .center(true)
+        .flags(nwg::WindowFlags::WINDOW | nwg::WindowFlags::MINIMIZE_BOX | nwg::WindowFlags::SYS_MENU)
+        .build(&mut app.window)?;
+
+    nwg::TrayNotification::builder()
+        .parent(&app.window)
+        .icon(Some(&app.icon))
+        .tip(Some("weixin-mcp"))
+        .flags(nwg::TrayNotificationFlags::USER_ICON)
+        .build(&mut app.tray)?;
+
+    nwg::Menu::builder().popup(true).parent(&app.window).build(&mut app.tray_menu)?;
+    nwg::MenuItem::builder().text("显示窗口").parent(&app.tray_menu).build(&mut app.tray_show)?;
+    nwg::MenuItem::builder().text("重新登录").parent(&app.tray_menu).build(&mut app.tray_relogin)?;
+    nwg::MenuItem::builder().text("退出").parent(&app.tray_menu).build(&mut app.tray_exit)?;
+
+    // ---- 状态区 ----
+    nwg::Label::builder()
+        .text("weixin-mcp · 个人微信桥接")
+        
+        .size((480, 28))
+        .position((20, 14))
+        .parent(&app.window)
+        .build(&mut app.lbl_title)?;
+    nwg::Label::builder()
+        .text("● 未登录")
+        
+        .size((240, 26))
+        .position((20, 48))
+        .parent(&app.window)
+        .build(&mut app.lbl_status)?;
+    nwg::Label::builder()
+        .text("账号：未登录    主人：未绑定")
+        
+        .size((480, 24))
+        .position((20, 78))
+        .parent(&app.window)
+        .build(&mut app.lbl_owner)?;
+    nwg::Button::builder().text("扫码登录 / 重新登录").size((160, 30)).position((20, 110)).parent(&app.window).build(&mut app.btn_login)?;
+    nwg::Button::builder().text("重置主人").size((100, 30)).position((190, 110)).parent(&app.window).build(&mut app.btn_reset_owner)?;
+    nwg::Button::builder().text("打开日志").size((100, 30)).position((300, 110)).parent(&app.window).build(&mut app.btn_logs)?;
+    nwg::CheckBox::builder()
+        .text("开机自启")
+        
+        .size((110, 30))
+        .position((410, 110))
+        .check_state(if autostart_enabled() { nwg::CheckBoxState::Checked } else { nwg::CheckBoxState::Unchecked })
+        .parent(&app.window)
+        .build(&mut app.chk_autostart)?;
+
+    // ---- 登录区 ----
+    nwg::Frame::builder()
+        .size((480, 300))
+        .position((20, 150))
+        .parent(&app.window)
+        .build(&mut app.frame_login)?;
+    app.frame_login.set_visible(false);
+    nwg::ImageFrame::builder()
+        .size((260, 260))
+        .position((110, 10))
+        .parent(&app.frame_login)
+        .build(&mut app.img_qr)?;
+    nwg::Label::builder()
+        .text("请用微信扫码")
+        
+        .size((440, 22))
+        .position((20, 270))
+        .parent(&app.frame_login)
+        .build(&mut app.lbl_login_hint)?;
+    nwg::TextBox::builder()
+        
+        .size((200, 28))
+        .position((20, 296))
+        .parent(&app.frame_login)
+        .build(&mut app.txt_verify)?;
+    app.txt_verify.set_visible(false);
+    nwg::Button::builder().text("提交验证码").size((120, 28)).position((230, 296)).parent(&app.frame_login).build(&mut app.btn_verify)?;
+    app.btn_verify.set_visible(false);
+    nwg::Button::builder().text("取消").size((80, 28)).position((370, 296)).parent(&app.frame_login).build(&mut app.btn_cancel_login)?;
+    app.btn_cancel_login.set_visible(false);
+
+    // ---- 消息流 ----
+    nwg::Label::builder().text("消息流").size((200, 24)).position((20, 460)).parent(&app.window).build(&mut app.lbl_events)?;
+    nwg::Button::builder().text("清空显示").size((90, 24)).position((410, 460)).parent(&app.window).build(&mut app.btn_clear_view)?;
+    let mut font_events = nwg::Font::default();
+    let _ = nwg::Font::builder().family("Consolas").size(14).build(&mut font_events);
+    nwg::TextBox::builder()
+        .font(Some(&font_events))
+        .size((480, 180))
+        .position((20, 488))
+        .readonly(true)
+        .flags(nwg::TextBoxFlags::VSCROLL | nwg::TextBoxFlags::AUTOVSCROLL)
+        .parent(&app.window)
+        .build(&mut app.txt_events)?;
+
+    #[allow(deprecated)]
+    nwg::Timer::builder().interval(500).parent(&app.window).build(&mut app.timer)?;
+    app.timer.start();
+
+    let app = Rc::new(app);
+    let ui = AppUi { inner: app.clone(), handler: RefCell::new(Vec::new()) };
+
+    // 事件绑定：窗口 + 托盘 + 各控件
+    let handles: Vec<nwg::ControlHandle> = vec![
+        app.window.handle.clone(),
+        app.tray.handle.clone(),
+        app.tray_show.handle.clone(),
+        app.tray_relogin.handle.clone(),
+        app.tray_exit.handle.clone(),
+        app.btn_login.handle.clone(),
+        app.btn_reset_owner.handle.clone(),
+        app.btn_logs.handle.clone(),
+        app.btn_verify.handle.clone(),
+        app.btn_cancel_login.handle.clone(),
+        app.btn_clear_view.handle.clone(),
+        app.timer.handle.clone(),
+        app.chk_autostart.handle.clone(),
+    ];
+    for h in handles {
+        let app2 = app.clone();
+        let handler = nwg::full_bind_event_handler(&h, move |evt, data, handle| {
+            on_event(&app2, evt, &data, &handle)
+        });
+        ui.handler.borrow_mut().push(handler);
+    }
+
+    refresh_static(&ui);
+    Ok(ui)
+}
+
+/// 生成 .ico 格式字节（32x32 单层，BGRA）——nwg Icon::builder source_bin 要 ICO 容器
+fn make_icon_ico(rgb: [u8; 4]) -> Vec<u8> {
+    let (w, h) = (32u16, 32u16);
+    let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+    let cx = 15.5;
+    let cy = 15.5;
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let inside = dx * dx + dy * dy <= 13.0 * 13.0;
+            let i = ((y as usize) * (w as usize) + (x as usize)) * 4;
+            if inside {
+                px[i] = rgb[2];
+                px[i + 1] = rgb[1];
+                px[i + 2] = rgb[0];
+                px[i + 3] = rgb[3];
+            }
+        }
+    }
+    // ICO 容器：header + dir + BITMAPINFOHEADER + XOR + AND mask
+    let bmp_size = 40 + px.len() + (w as usize * h as usize / 8);
+    let mut ico = Vec::with_capacity(6 + 16 + bmp_size);
+    ico.extend_from_slice(&[0, 0]); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // type icon
+    ico.extend_from_slice(&1u16.to_le_bytes()); // count
+    ico.push(w as u8);
+    ico.push(h as u8);
+    ico.extend_from_slice(&[0, 0]); // colors, reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
+    ico.extend_from_slice(&(bmp_size as u32).to_le_bytes());
+    ico.extend_from_slice(&22u32.to_le_bytes()); // offset
+    // BITMAPINFOHEADER（高度 = 2 倍：XOR + AND）
+    ico.extend_from_slice(&40u32.to_le_bytes());
+    ico.extend_from_slice(&(w as i32).to_le_bytes());
+    ico.extend_from_slice(&((h as i32) * 2).to_le_bytes());
+    ico.extend_from_slice(&1u16.to_le_bytes());
+    ico.extend_from_slice(&32u16.to_le_bytes());
+    ico.extend_from_slice(&[0u8; 24]);
+    // XOR：自底向上 BGRA
+    for row in px.chunks(w as usize * 4).rev() {
+        ico.extend_from_slice(row);
+    }
+    // AND mask：全 0（不透明由 alpha 决定）
+    ico.extend_from_slice(&vec![0u8; w as usize * h as usize / 8]);
+    ico
+}
+
+pub fn run() -> Result<()> {
+    store::init_logging(true)?;
+
+    let (tx_cmd, rx_cmd) = channel::<UiCmd>();
+    let (tx_event, rx_event) = channel::<UiEvent>();
+
+    nwg::init()?;
+    let _ = nwg::Font::set_global_default(Some(build_font()));
+
+    let ui = build_ui(tx_cmd.clone(), rx_event)?;
+
+    spawn_backend(tx_event, rx_cmd)?;
+
+    // 启动时：未登录自动弹登录
+    if !store::read_state()?.logged_in() {
+        let _ = ui.tx_cmd.send(UiCmd::StartLogin);
+    }
+
+    // 消息循环：每轮 drain 一次通道（Timer 500ms 也兜底刷新）
+    nwg::dispatch_thread_events_with_callback(|| {
+        std::thread::sleep(Duration::from_millis(30));
+    });
+
+    // 退出：停守护
+    let _ = ui.tx_cmd.send(UiCmd::StopBridge);
+    let _ = store::update_state(|s| s.heartbeat_ms = 0);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bmp_header_valid() {
+        let dark = vec![true, false, false, true];
+        let bmp = qr_matrix_to_bmp(&dark, 2, 2, 1);
+        assert_eq!(&bmp[0..2], b"BM");
+        let total = u32::from_le_bytes([bmp[2], bmp[3], bmp[4], bmp[5]]) as usize;
+        assert_eq!(total, bmp.len());
+        let data_off = u32::from_le_bytes([bmp[10], bmp[11], bmp[12], bmp[13]]) as usize;
+        assert_eq!(data_off, 54);
+        let bw = i32::from_le_bytes([bmp[18], bmp[19], bmp[20], bmp[21]]);
+        let bh = i32::from_le_bytes([bmp[22], bmp[23], bmp[24], bmp[25]]);
+        assert_eq!((bw, bh), (6, 6)); // 2*2 + 2*1 quiet each side
+        assert_eq!(u16::from_le_bytes([bmp[28], bmp[29]]), 24);
+        // 像素自底向上：最后一行（bmp 顺序第一个像素行）对应 y=5（静区）→ 白
+        assert_eq!(bmp[54], 0xFF);
+        // dim=6：静区 1 + 模块 2*2px + 静区 1。x∈{1,2}→模块0，x∈{3,4}→模块1
+        // 行序：文件第 i 行对应 y=5-i；y=1（模块行 0）→ i=4
+        let row_size = (6 * 3 + 3) & !3;
+        let row_y1 = 54 + 4 * row_size;
+        assert_eq!(bmp[row_y1 + 1 * 3], 0x00, "dark module (0,0) @ x=1");
+        assert_eq!(bmp[row_y1 + 2 * 3], 0x00, "dark module (0,0) @ x=2");
+        assert_eq!(bmp[row_y1 + 3 * 3], 0xFF, "light module (1,0) @ x=3");
+        assert_eq!(bmp[row_y1 + 4 * 3], 0xFF, "light module (1,0) @ x=4");
+    }
+
+    #[test]
+    fn ico_header_valid() {
+        let ico = make_icon_ico([1, 2, 3, 255]);
+        assert_eq!(&ico[4..6], &1u16.to_le_bytes());
+        assert_eq!(ico[6], 32);
+        assert_eq!(ico[7], 32);
+        assert_eq!(u16::from_le_bytes([ico[12], ico[13]]), 32); // bpp
+        // XOR 区行序自底向上：第 16 行（y=15）中心像素 x=15 在圆内 → 绿
+        let xor = 22 + 40;
+        let row15 = xor + 15 * (32 * 4);
+        let px = row15 + 15 * 4;
+        assert_eq!(ico[px], 3); // B
+        assert_eq!(ico[px + 1], 2); // G
+        assert_eq!(ico[px + 2], 1); // R
+        assert_eq!(ico[px + 3], 255); // A
+    }
 }

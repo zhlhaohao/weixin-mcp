@@ -135,14 +135,6 @@ impl Client {
         format!("{}/{}", self.base_url, endpoint.trim_start_matches('/'))
     }
 
-    /// 登录接口专用：只带 app 头，不带 token / AuthorizationType / UIN（对齐腾讯包 2.4.6 GET 最小集合）
-    fn login_headers(&self) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert("iLink-App-Id", HeaderValue::from_static("bot"));
-        h.insert("iLink-App-ClientVersion", HeaderValue::from_str(&client_version_int().to_string()).unwrap());
-        h
-    }
-
     async fn parse<T: ApiResp>(resp: reqwest::Response, endpoint: &str) -> Result<T, IlinkError> {
         let status = resp.status();
         let text = resp.text().await.map_err(|e| IlinkError::Network { kind: IlinkError::net_kind(&e), source: e })?;
