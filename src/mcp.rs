@@ -112,10 +112,13 @@ impl WeixinMcp {
         Ok((st, to))
     }
 
-    #[tool(description = "通过个人微信给用户（owner，默认）发一条文本通知。
-适用于：长任务完成通知、向用户提问并期望回复、向用户索取验证码等。
-文本会自动处理：删除「## 参考资料」节与 [N] 引用标记、剥离 Markdown 语法、超过 2000 字按段落分段顺序发送。
-如需用户回复，发送后调用 wait_reply 等待。
+    #[tool(description = "通过个人微信给用户（owner，默认）发一条文本通知——用户不在当前对话里时的触达通道。
+**仅用于**：长任务完成通知、向用户提问、向用户索取验证码、任务中途重要进展。
+**不要**用它发普通对话回复（用户正在对话中时直接回答即可，发微信是刷屏）。
+文本自动处理：删除「## 参考资料」节与 [N] 引用标记、剥离 Markdown、超过 2000 字按段落分段顺序发送。
+发送后按场景选收回复方式：**必须拿到回复才能继续**（验证码、二选一决策）→ 调 wait_reply 阻塞等待；
+**任务可继续、有空再看** → 后续步骤中调 fetch_replies 轮询，不要阻塞。
+若返回「context_token 失效」：提示用户给 bot 发一条任意微信消息后重试。
 返回 {sent, total_chars, context_token_used}。")]
     async fn notify(&self, Parameters(params): Parameters<NotifyParams>) -> Result<String, ErrorData> {
         let (st, owner) = self.ctx()?;
@@ -146,9 +149,11 @@ impl WeixinMcp {
         Ok(json!({ "sent": sent, "total_chars": cleaned.chars().count(), "context_token_used": !token.is_empty() }).to_string())
     }
 
-    #[tool(description = "等待用户（owner）的微信回复。阻塞直到有回复或超时。
-默认等待 120 秒，上限 600 秒。拉走的回复不会再次返回。
-返回 {reply: {id, text, image_path?, ts}} 或 {timeout: true}。
+    #[tool(description = "阻塞等待用户（owner）的微信回复，直到有回复或超时。
+**仅在必须拿到回复才能继续时使用**（验证码、关键决策）——阻塞期间 agent 无法执行其他工具。
+长任务中途的进度确认、非关键询问，用 fetch_replies 轮询代替，不要阻塞。
+默认 120 秒，上限 600 秒。拉走的回复不会再次返回。
+返回 {reply: {id, text, image_path?, ts}} 或 {timeout: true}（超时后可再调一次，或改用 fetch_replies）。
 若 reply.image_path 非空：**必须先用 inspect_image 工具查看该图片**再作答，不要凭空猜测图片内容。
 sensitive=true 表示这是敏感内容（如验证码）：请勿写入任何持久记录或日志。")]
     async fn wait_reply(&self, Parameters(params): Parameters<WaitReplyParams>) -> Result<String, ErrorData> {
@@ -171,6 +176,8 @@ sensitive=true 表示这是敏感内容（如验证码）：请勿写入任何�
     }
 
     #[tool(description = "非阻塞拉取用户（owner）的所有未读微信回复（24 小时内）。拉走的不会再次返回。
+适合：notify 后不想阻塞等待、长任务各阶段之间轮询用户有无新指示、任务完成后收尾检查。
+没消息时立即返回 []。需要阻塞等待用 wait_reply。
 返回 [{id, text, image_path?, ts}]。
 若某条 image_path 非空：**必须先用 inspect_image 工具查看该图片**再作答。")]
     async fn fetch_replies(&self, Parameters(params): Parameters<FetchRepliesParams>) -> Result<String, ErrorData> {
@@ -185,7 +192,8 @@ sensitive=true 表示这是敏感内容（如验证码）：请勿写入任何�
         Ok(json!(out).to_string())
     }
 
-    #[tool(description = "列出可联系的微信用户（当前只有 owner = 扫码登录者）。
+    #[tool(description = "列出可联系的微信用户（当前只有 owner = 扫码登录者），以及 token 是否就绪。
+首次使用 notify 前可调一次确认 owner 已绑定；日常不必每次调。
 返回 [{id, name, token_ready, last_seen_ms?}]。token_ready=false 表示对方尚未回复过，发送可能不在同一会话。")]
     async fn contacts(&self, Parameters(_): Parameters<EmptyParams>) -> Result<String, ErrorData> {
         let (st, owner) = self.ctx()?;
