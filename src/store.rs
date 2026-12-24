@@ -110,12 +110,12 @@ impl HttpConfig {
     }
 }
 
-/// 生成 32 字节随机 token（hex）
+/// 生成 8 位 token（小写字母+数字，去掉易混的 0/o/l/i）
 pub fn generate_token() -> String {
-    use rand::RngCore;
-    let mut b = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut b);
-    hex::encode(b)
+    use rand::Rng;
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz123456789";
+    let mut rng = rand::thread_rng();
+    (0..8).map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char).collect()
 }
 
 impl State {

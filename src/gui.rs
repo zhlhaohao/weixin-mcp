@@ -243,9 +243,9 @@ fn on_event(app: &App, evt: nwg::Event, evt_data: &nwg::EventData, handle: &nwg:
                         return;
                     }
                 };
-                // 有 token 即启用；没有就自动生成一个
+                // 有 token 即启用；没有就自动生成一个。旧的长 token（32B hex）也换短的
                 let token = store::read_state().map(|s| s.http.token).unwrap_or_default();
-                let token = if token.is_empty() { store::generate_token() } else { token };
+                let token = if token.len() != 8 { store::generate_token() } else { token };
                 let cfg = store::HttpConfig { port, bind_all: app.chk_bind_all.check_state() == nwg::CheckBoxState::Checked, token };
                 let _ = store::update_state(|s| s.http = cfg.clone());
                 app.txt_token.set_text(&cfg.token);
@@ -840,7 +840,7 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         .readonly(true)
         .flags(nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::TAB_STOP)
         .font(Some(&font_token))
-        .size(sz(160, 28))
+        .size(sz(90, 28))
         .position(pos(PAD + 320, HTTP_ROW_Y))
         .parent(&app.window)
         .build(&mut app.txt_token)?;
