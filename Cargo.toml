@@ -23,7 +23,10 @@ dirs = "6"
 fd-lock = "4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
-rmcp = { version = "0.6", features = ["server", "transport-io"] }
+rmcp = { version = "0.6", features = ["server", "transport-io", "transport-streamable-http-server"] }
+axum = "0.8"
+tower = "0.5"
+http = "1"
 schemars = "1"
 qrcode = "0.14"
 regex = "1"

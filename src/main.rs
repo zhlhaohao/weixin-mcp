@@ -31,6 +31,8 @@ enum Command {
     Gui,
     /// 以 stdio MCP server 运行（被 doclens 等 MCP 宿主 spawn）
     Mcp,
+    /// 无 GUI：长轮询 + HTTP MCP server（按 state.json 的 http 配置；服务器/调试用）
+    Http,
     /// CLI：终端显示登录二维码，扫码后写入 state.json
     Login,
     /// CLI：前台长轮询，打印收到的消息（调试用）
@@ -44,6 +46,7 @@ fn main() -> anyhow::Result<()> {
     match command {
         Command::Gui => gui::run(),
         Command::Mcp => mcp::run_stdio(),
+        Command::Http => bridge::cli_http(),
         Command::Login => bridge::cli_login(),
         Command::Poll => bridge::cli_poll(),
         Command::DataDir => {

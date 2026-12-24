@@ -260,6 +260,35 @@ pub fn cli_poll() -> Result<()> {
     })
 }
 
+/// `weixin-mcp http`：无 GUI，长轮询 + HTTP MCP，Ctrl+C 退出
+pub fn cli_http() -> Result<()> {
+    store::init_logging(false)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let st = store::read_state()?;
+    let _http = if st.http.enabled {
+        let r = running.clone();
+        Some(crate::mcp::HttpServer::start(&rt, &st.http, move || r.load(std::sync::atomic::Ordering::SeqCst))?)
+    } else {
+        eprintln!("HTTP MCP 未启用（state.json http.enabled=false），只跑长轮询");
+        None
+    };
+    rt.block_on(async {
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            use std::io::Read;
+            let _ = std::io::stdin().read_exact(&mut [0u8; 1]);
+            let _ = tx.send(true);
+        });
+        run(rx, |ev| match ev {
+            BridgeEvent::Status(s) => eprintln!("[status] {s:?}"),
+            BridgeEvent::Inbound { from, summary } => eprintln!("[in] {from}: {summary}"),
+            BridgeEvent::Error(e) => eprintln!("[error] {e}"),
+        })
+        .await
+    })
+}
+
 fn read_line() -> Result<String> {
     let mut s = String::new();
     std::io::stdin().read_line(&mut s)?;

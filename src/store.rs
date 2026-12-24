@@ -73,9 +73,50 @@ pub struct State {
     /// getupdates 游标
     #[serde(default)]
     pub sync_buf: String,
-    /// GUI 守护最近一次心跳（ms）。MCP 用它判断桥接是否在跑。
+    /// GUI 守护最近一次心跳（ms）。stdio MCP 子进程用它判断桥接是否在跑。
     #[serde(default)]
     pub heartbeat_ms: u64,
+    /// HTTP MCP server 配置（守护进程内监听）
+    #[serde(default)]
+    pub http: HttpConfig,
+}
+
+/// HTTP MCP server 配置。`token` 为 Bearer 凭据（明文存 state.json，与 bot_token 同级）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_http_port")]
+    pub port: u16,
+    /// true = 监听 0.0.0.0（局域网可达）；false = 仅 127.0.0.1
+    #[serde(default)]
+    pub bind_all: bool,
+    #[serde(default)]
+    pub token: String,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self { enabled: false, port: default_http_port(), bind_all: false, token: String::new() }
+    }
+}
+
+fn default_http_port() -> u16 {
+    6199
+}
+
+impl HttpConfig {
+    pub fn bind_addr(&self) -> String {
+        format!("{}:{}", if self.bind_all { "0.0.0.0" } else { "127.0.0.1" }, self.port)
+    }
+}
+
+/// 生成 32 字节随机 token（hex）
+pub fn generate_token() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut b);
+    hex::encode(b)
 }
 
 impl State {

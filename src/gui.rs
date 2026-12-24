@@ -95,6 +95,8 @@ enum UiCmd {
     SubmitVerifyCode(String),
     CancelLogin,
     StopBridge,
+    /// 应用 HTTP MCP 配置（后端 sync_http）
+    ApplyHttp(store::HttpConfig),
 }
 
 // ---------- UI 状态 ----------
@@ -125,6 +127,17 @@ struct App {
     btn_login: nwg::Button,
     btn_logs: nwg::Button,
     chk_autostart: nwg::CheckBox,
+    // HTTP MCP 配置行
+    chk_http: nwg::CheckBox,
+    lbl_port: nwg::Label,
+    txt_port: nwg::TextBox,
+    chk_bind_all: nwg::CheckBox,
+    lbl_token: nwg::Label,
+    txt_token: nwg::TextBox,
+    btn_gen_token: nwg::Button,
+    btn_copy_token: nwg::Button,
+    btn_apply_http: nwg::Button,
+    lbl_http_status: nwg::Label,
 
     // 登录区
     frame_login: nwg::Frame,
@@ -226,6 +239,39 @@ fn on_event(app: &App, evt: nwg::Event, evt_data: &nwg::EventData, handle: &nwg:
                 if let Err(e) = set_autostart(on) {
                     let _ = nwg::modal_info_message(&app.window, "开机自启", &format!("设置失败：{e}"));
                 }
+            } else if handle == &app.btn_gen_token.handle {
+                let tok = store::generate_token();
+                let _ = store::update_state(|s| s.http.token = tok.clone());
+                app.txt_token.set_text(&format!("{}…", &tok[..8]));
+                refresh_http_status(app);
+            } else if handle == &app.btn_copy_token.handle {
+                let tok = store::read_state().map(|s| s.http.token).unwrap_or_default();
+                if tok.is_empty() {
+                    let _ = nwg::modal_info_message(&app.window, "复制 Token", "尚未生成 token。");
+                } else {
+                    set_clipboard(&tok);
+                    app.lbl_http_status.set_text("Token 已复制到剪贴板");
+                }
+            } else if handle == &app.btn_apply_http.handle {
+                let port: u16 = match app.txt_port.text().trim().parse() {
+                    Ok(p) if p >= 1024 => p,
+                    _ => {
+                        let _ = nwg::modal_info_message(&app.window, "端口", "端口须为 1024–65535 的整数");
+                        return;
+                    }
+                };
+                let cfg = store::HttpConfig {
+                    enabled: app.chk_http.check_state() == nwg::CheckBoxState::Checked,
+                    port,
+                    bind_all: app.chk_bind_all.check_state() == nwg::CheckBoxState::Checked,
+                    token: store::read_state().map(|s| s.http.token).unwrap_or_default(),
+                };
+                if cfg.enabled && cfg.token.is_empty() {
+                    let _ = nwg::modal_info_message(&app.window, "HTTP MCP", "启用前请先生成 Token。");
+                    return;
+                }
+                let _ = store::update_state(|s| s.http = cfg.clone());
+                let _ = app.tx_cmd.send(UiCmd::ApplyHttp(cfg));
             }
         }
         _ => {}
@@ -233,11 +279,60 @@ fn on_event(app: &App, evt: nwg::Event, evt_data: &nwg::EventData, handle: &nwg:
     let _ = evt_data;
 }
 
+fn set_clipboard(text: &str) {
+    // Win32 剪贴板：nwg 有 clipboard feature 时可用；这里用最小 FFI 避免加 feature
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: *mut core::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, data: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut core::ffi::c_void;
+        fn GlobalLock(h: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn GlobalUnlock(h: *mut core::ffi::c_void) -> i32;
+    }
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    // UTF-16 + 终止 NUL
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let bytes = wide.len() * 2;
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if h.is_null() { return; }
+        let p = GlobalLock(h) as *mut u16;
+        if p.is_null() { return; }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+        GlobalUnlock(h);
+        if OpenClipboard(std::ptr::null_mut()) != 0 {
+            EmptyClipboard();
+            SetClipboardData(CF_UNICODETEXT, h);
+            CloseClipboard();
+        }
+    }
+}
+
+fn refresh_http_status(app: &App) {
+    let st = store::read_state().unwrap_or_default();
+    let s = if !st.http.enabled {
+        "HTTP MCP 未启用".to_string()
+    } else if st.http.token.is_empty() {
+        "HTTP MCP：缺 token".to_string()
+    } else {
+        format!("HTTP MCP：http://{}/mcp  （Bearer token 认证）", st.http.bind_addr())
+    };
+    app.lbl_http_status.set_text(&s);
+}
+
 fn refresh_static(app: &App) {
     let st = store::read_state().unwrap_or_default();
     let owner = if st.owner_id.is_empty() { "未绑定".to_string() } else { st.owner_id.clone() };
     let login = if st.logged_in() { "已登录" } else { "未登录" };
     app.lbl_owner.set_text(&format!("账号：{login}    主人：{owner}"));
+    refresh_http_status(app);
 }
 
 fn refresh_events(app: &App) {
@@ -365,6 +460,9 @@ struct Backend {
     rt: tokio::runtime::Runtime,
     tx_event: Sender<UiEvent>,
     shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    /// 长轮询 bridge 是否在跑（HTTP MCP 工具用它判 BRIDGE_DOWN，不读 heartbeat 文件）
+    bridge_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    http: Mutex<Option<crate::mcp::HttpServer>>,
 }
 
 impl Backend {
@@ -372,12 +470,35 @@ impl Backend {
         if let Some(tx) = self.shutdown.lock().unwrap().take() {
             let _ = tx.send(true);
         }
+        self.bridge_running.store(false, Ordering::SeqCst);
+    }
+
+    /// 按 state.http 配置（重新）启动 HTTP MCP server。enabled=false 时停掉。
+    fn sync_http(&self) {
+        *self.http.lock().unwrap() = None;
+        let Ok(st) = store::read_state() else { return };
+        if !st.http.enabled {
+            return;
+        }
+        let cfg = st.http.clone();
+        let running = self.bridge_running.clone();
+        match crate::mcp::HttpServer::start(&self.rt, &cfg, move || running.load(Ordering::SeqCst)) {
+            Ok(srv) => {
+                tracing::info!("HTTP MCP on {}", srv.addr);
+                *self.http.lock().unwrap() = Some(srv);
+            }
+            Err(e) => {
+                tracing::error!("HTTP MCP start failed: {e:#}");
+                let _ = self.tx_event.send(UiEvent::Bridge(BridgeEvent::Error(format!("HTTP MCP 启动失败：{e:#}"))));
+            }
+        }
     }
 
     fn start_bridge(&self) {
         self.stop_bridge();
         let (tx, rx) = tokio::sync::watch::channel(false);
         *self.shutdown.lock().unwrap() = Some(tx);
+        self.bridge_running.store(true, Ordering::SeqCst);
         let tx_ev = self.tx_event.clone();
         self.rt.spawn(async move {
             let mut last_status: Option<BridgeStatus> = None;
@@ -492,7 +613,16 @@ impl Backend {
 
 fn spawn_backend(tx_event: Sender<UiEvent>, rx_cmd: Receiver<UiCmd>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let backend: &'static Backend = Box::leak(Box::new(Backend { rt, tx_event, shutdown: Mutex::new(None) }));
+    let backend: &'static Backend = Box::leak(Box::new(Backend {
+        rt,
+        tx_event,
+        shutdown: Mutex::new(None),
+        bridge_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        http: Mutex::new(None),
+    }));
+
+    // 启动时：按配置起 HTTP MCP（独立于 bridge，未登录也能起——tools 会返回未登录错误）
+    backend.sync_http();
 
     // 启动时：已登录则起守护
     if store::read_state().map(|s| s.logged_in()).unwrap_or(false) {
@@ -516,6 +646,7 @@ fn spawn_backend(tx_event: Sender<UiEvent>, rx_cmd: Receiver<UiCmd>) -> Result<(
                     *VERIFY_CODE_SLOT.lock().unwrap() = Some(code);
                 }
                 UiCmd::CancelLogin => LOGIN_CANCEL.store(true, Ordering::SeqCst),
+                UiCmd::ApplyHttp(_) => backend.sync_http(),
                 UiCmd::StopBridge => {
                     backend.stop_bridge();
                     let _ = backend.tx_event.send(UiEvent::Exited);
@@ -579,14 +710,16 @@ fn font_pt(pt: u32) -> u32 {
 
 /// 布局常量（逻辑像素）
 const WIN_W: i32 = 560;
-const WIN_H: i32 = 640;
+const WIN_H: i32 = 680;
 const PAD: i32 = 20;
 const INNER_W: i32 = WIN_W - PAD * 2;
 const BTN_ROW_Y: i32 = 96;
 const LOGIN_FRAME_H: i32 = 330;
 /// 登录区隐藏 / 显示时消息流标题的 y
-const EVENTS_Y_COMPACT: i32 = BTN_ROW_Y + 40;
-const EVENTS_Y_WITH_LOGIN: i32 = BTN_ROW_Y + 38 + LOGIN_FRAME_H + 8;
+const HTTP_ROW_Y: i32 = BTN_ROW_Y + 40;
+const HTTP_STATUS_Y: i32 = HTTP_ROW_Y + 34;
+const EVENTS_Y_COMPACT: i32 = HTTP_ROW_Y + 66;
+const EVENTS_Y_WITH_LOGIN: i32 = HTTP_ROW_Y + 66 + LOGIN_FRAME_H + 8;
 
 fn build_font() -> nwg::Font {
     // 中文字体：系统 UI 字体（微软雅黑），不打包
@@ -627,6 +760,16 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         btn_login: Default::default(),
         btn_logs: Default::default(),
         chk_autostart: Default::default(),
+        chk_http: Default::default(),
+        lbl_port: Default::default(),
+        txt_port: Default::default(),
+        chk_bind_all: Default::default(),
+        lbl_token: Default::default(),
+        txt_token: Default::default(),
+        btn_gen_token: Default::default(),
+        btn_copy_token: Default::default(),
+        btn_apply_http: Default::default(),
+        lbl_http_status: Default::default(),
         frame_login: Default::default(),
         img_qr: Default::default(),
         bmp_qr: RefCell::new(None),
@@ -699,10 +842,64 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         .parent(&app.window)
         .build(&mut app.chk_autostart)?;
 
+    // ---- HTTP MCP 配置行 ----
+    let st0 = store::read_state().unwrap_or_default();
+    nwg::CheckBox::builder()
+        .text("HTTP MCP")
+        .size(sz(100, 30))
+        .position(pos(PAD, HTTP_ROW_Y))
+        .check_state(if st0.http.enabled { nwg::CheckBoxState::Checked } else { nwg::CheckBoxState::Unchecked })
+        .parent(&app.window)
+        .build(&mut app.chk_http)?;
+    nwg::Label::builder()
+        .text("端口")
+        .size(sz(34, 30))
+        .position(pos(PAD + 105, HTTP_ROW_Y))
+        .parent(&app.window)
+        .build(&mut app.lbl_port)?;
+    nwg::TextBox::builder()
+        .text(&st0.http.port.to_string())
+        .flags(nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::TAB_STOP) // 单行：去默认的 VSCROLL/HSCROLL
+        .size(sz(60, 28))
+        .position(pos(PAD + 140, HTTP_ROW_Y))
+        .parent(&app.window)
+        .build(&mut app.txt_port)?;
+    nwg::CheckBox::builder()
+        .text("局域网")
+        .size(sz(80, 30))
+        .position(pos(PAD + 210, HTTP_ROW_Y))
+        .check_state(if st0.http.bind_all { nwg::CheckBoxState::Checked } else { nwg::CheckBoxState::Unchecked })
+        .parent(&app.window)
+        .build(&mut app.chk_bind_all)?;
+    nwg::Label::builder()
+        .text("Token")
+        .size(sz(44, 30))
+        .position(pos(PAD + 300, HTTP_ROW_Y))
+        .parent(&app.window)
+        .build(&mut app.lbl_token)?;
+    let tok_disp = if st0.http.token.is_empty() { String::new() } else { format!("{}…", &st0.http.token[..8]) };
+    nwg::TextBox::builder()
+        .text(&tok_disp)
+        .readonly(true)
+        .flags(nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::TAB_STOP)
+        .size(sz(70, 28))
+        .position(pos(PAD + 345, HTTP_ROW_Y))
+        .parent(&app.window)
+        .build(&mut app.txt_token)?;
+    nwg::Button::builder().text("生成").size(sz(50, 28)).position(pos(PAD + 420, HTTP_ROW_Y)).parent(&app.window).build(&mut app.btn_gen_token)?;
+    nwg::Button::builder().text("应用").size(sz(60, 28)).position(pos(WIN_W - PAD - 60, HTTP_ROW_Y)).parent(&app.window).build(&mut app.btn_apply_http)?;
+    nwg::Label::builder()
+        .text("")
+        .size(sz(INNER_W - 110, 22))
+        .position(pos(PAD, HTTP_STATUS_Y))
+        .parent(&app.window)
+        .build(&mut app.lbl_http_status)?;
+    nwg::Button::builder().text("复制 Token").size(sz(100, 24)).position(pos(WIN_W - PAD - 100, HTTP_STATUS_Y)).parent(&app.window).build(&mut app.btn_copy_token)?;
+
     // ---- 登录区（Frame 容器；二维码 252 逻辑像素 + 提示 + 验证码行） ----
     nwg::Frame::builder()
         .size(sz(INNER_W, LOGIN_FRAME_H))
-        .position(pos(PAD, BTN_ROW_Y + 38))
+        .position(pos(PAD, HTTP_ROW_Y + 66))
         .parent(&app.window)
         .build(&mut app.frame_login)?;
     let qr_sz = 252;
@@ -718,6 +915,7 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         .parent(&app.frame_login)
         .build(&mut app.lbl_login_hint)?;
     nwg::TextBox::builder()
+        .flags(nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::TAB_STOP)
         .size(sz(200, 28))
         .position(pos(20, qr_sz + 44))
         .parent(&app.frame_login)

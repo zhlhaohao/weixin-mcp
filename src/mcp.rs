@@ -1,6 +1,7 @@
 //! stdio MCP server。被 doclens 等 MCP 宿主 spawn；只读 state / tokens，写 pending ack 与 events。
 //! **不发长轮询**——GUI 守护没跑时所有工具返回明确错误。
 
+use std::{sync::Arc, time::Duration};
 use schemars::JsonSchema;
 use rmcp::{ServerHandler, handler::server::router::tool::ToolRouter, handler::server::wrapper::Parameters, model::ErrorData, service::serve_server, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,13 @@ const BRIDGE_DOWN: &str = "微信桥接未运行：请先启动 weixin-mcp（托
 #[derive(Clone)]
 pub struct WeixinMcp {
     tool_router: ToolRouter<WeixinMcp>,
+    /// 守护是否在跑。stdio 子进程：读 heartbeat 文件；HTTP 模式（守护进程内）：查内存标志。
+    bridge_alive: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// 判定方式：stdio 子进程读 state.heartbeat_ms
+pub fn bridge_alive_from_file() -> bool {
+    store::read_state().map(|s| s.bridge_alive()).unwrap_or(false)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -80,8 +88,8 @@ pub struct Contact {
 
 #[tool_router]
 impl WeixinMcp {
-    fn new() -> Self {
-        Self { tool_router: Self::tool_router() }
+    pub fn new(bridge_alive: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self { tool_router: Self::tool_router(), bridge_alive: std::sync::Arc::new(bridge_alive) }
     }
 
     fn ctx(&self) -> Result<(store::State, String), ErrorData> {
@@ -89,7 +97,7 @@ impl WeixinMcp {
         if !st.logged_in() {
             return Err(ErrorData::invalid_params("微信未登录：请在 weixin-mcp 托盘程序里扫码登录", None));
         }
-        if !st.bridge_alive() {
+        if !(self.bridge_alive)() {
             return Err(ErrorData::invalid_params(BRIDGE_DOWN, None));
         }
         let to = st.owner_id.clone();
@@ -242,9 +250,98 @@ pub fn run_stdio() -> anyhow::Result<()> {
     store::init_logging(false)?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
-        let service = WeixinMcp::new();
+        let service = WeixinMcp::new(bridge_alive_from_file);
         let running = serve_server(service, (stdin(), stdout())).await?;
         running.waiting().await?;
         Ok(())
     })
+}
+
+// ---------- Streamable HTTP（守护进程内） ----------
+
+/// HTTP MCP server 的运行句柄：drop 即停。
+pub struct HttpServer {
+    pub addr: String,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl HttpServer {
+    /// 在 `cfg.bind_addr()` 上启动。`bridge_alive` 查内存标志（HTTP 模式下守护就是本进程）。
+    /// Bearer token 每次请求从 `state.json` 读取——面板改 token 立即生效，无需重启 server。
+    pub fn start(rt: &tokio::runtime::Runtime, cfg: &store::HttpConfig, bridge_alive: impl Fn() -> bool + Send + Sync + 'static) -> anyhow::Result<Self> {
+        let addr: std::net::SocketAddr = cfg.bind_addr().parse()?;
+        let bind = addr;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let alive: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = std::sync::Arc::new(bridge_alive);
+
+        let handle = rt.spawn(async move {
+            if let Err(e) = serve_http_inner(bind, alive, rx).await {
+                tracing::error!("http mcp server exited: {e:#}");
+            }
+        });
+        Ok(Self { addr: addr.to_string(), shutdown: tx, handle })
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        self.handle.abort();
+    }
+}
+
+async fn serve_http_inner(
+    bind: std::net::SocketAddr,
+    alive: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    use axum::{Router, middleware::from_fn};
+    use rmcp::transport::streamable_http_server::{session::local::LocalSessionManager, tower::{StreamableHttpServerConfig, StreamableHttpService}};
+
+    let alive2 = alive.clone();
+    let mcp = StreamableHttpService::new(
+        move || Ok(WeixinMcp::new({ let a = alive2.clone(); move || a() })),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig {
+            sse_keep_alive: Some(Duration::from_secs(15)),
+            stateful_mode: true,
+        },
+    );
+
+    // StreamableHttpService 实现 tower::Service<Request<RequestBody>>，直接作 axum handler（any method）
+    // StreamableHttpService 是 tower::Service（非 axum Handler）：用 nest_service 挂载
+    let app = Router::new()
+        .nest_service("/mcp", mcp)
+        .layer(from_fn(auth_middleware));
+
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    tracing::info!("HTTP MCP server listening on http://{bind}/mcp");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.wait_for(|v| *v).await;
+        })
+        .await?;
+    Ok(())
+}
+
+/// Bearer 认证。token 每次请求从 state.json 读——面板改 token 立即生效。
+async fn auth_middleware(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let expected = store::read_state().map(|s| s.http.token).unwrap_or_default();
+    if expected.is_empty() {
+        return (StatusCode::FORBIDDEN, "HTTP MCP 未配置 token：请在 weixin-mcp 面板生成").into_response();
+    }
+    let presented = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if presented != expected {
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    }
+    next.run(req).await
 }
