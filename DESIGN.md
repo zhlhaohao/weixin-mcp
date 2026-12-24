@@ -33,7 +33,7 @@ weixin-mcp.exe poll       → CLI 前台长轮询（调试用）
 | 认证 | 无（信任 spawn 权限） | `Authorization: Bearer <token>`，每次请求校验 `state.http.token` |
 | bridge 存活判定 | 读 `state.heartbeat_ms`（90s 窗口） | 守护进程内存 `AtomicBool` |
 | 适用 | 本机宿主（doclens、Claude Desktop） | 远端 / 多宿主 / curl 调试 |
-| 默认 | 始终可用 | `state.http.enabled=false`，面板开启 |
+| 默认 | 始终可用 | 无 token 时不启动；面板「应用」即生成 token 并启动 |
 
 守护与 stdio 子进程通过 `%APPDATA%\weixin-mcp\` 下的文件通信：
 
@@ -117,7 +117,7 @@ stdio 子进程**不发长轮询**，只做 `sendmessage` / `getconfig` / `sendt
   - 状态卡：账号、owner、token 就绪、上次轮询时间；未登录时内嵌**二维码**（`qrcode` crate 把 `qrcode_img_content` URL 自渲染成 `ColorImage`）+ 验证码输入框 + 状态文字（等待扫码 / 已扫码请确认 / 需要验证码 / 已过期）
   - 消息流：tail `events.jsonl`，最新在底，自动滚动；行格式 `HH:MM:SS ←/→ 对端 摘要`
   - 操作：重新登录（= 换主人）、打开日志文件夹、开机自启开关（HKCU Run）
-  - **HTTP MCP 配置行**：启用 ☑ / 端口（默认 6199）/ 局域网 ☐（0.0.0.0）/ Token（「生成」产生 32 字节 hex，「复制」进剪贴板）/「应用」（重启 server，token 改动即时生效无需重启）；状态文字显示 `http://<bind>/mcp`
+  - **HTTP MCP 配置行**：端口（默认 6199）/ 局域网 ☐（0.0.0.0）/ Token（只读显示完整 64 hex，可选中复制）/「应用」。**有 token = 启用**；「应用」时 token 为空则自动生成 32 字节 hex；改端口需「应用」重启 server
 - 中文字体：运行时加载 `C:\Windows\Fonts\msyh.ttc`，不打包。
 - 二维码 5 分钟过期，自动刷新最多 3 次。
 

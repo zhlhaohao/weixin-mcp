@@ -266,11 +266,11 @@ pub fn cli_http() -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let st = store::read_state()?;
-    let _http = if st.http.enabled {
+    let _http = if !st.http.token.is_empty() {
         let r = running.clone();
         Some(crate::mcp::HttpServer::start(&rt, &st.http, move || r.load(std::sync::atomic::Ordering::SeqCst))?)
     } else {
-        eprintln!("HTTP MCP 未启用（state.json http.enabled=false），只跑长轮询");
+        eprintln!("HTTP MCP 未配置 token，只跑长轮询");
         None
     };
     rt.block_on(async {

@@ -84,8 +84,7 @@ pub struct State {
 /// HTTP MCP server 配置。`token` 为 Bearer 凭据（明文存 state.json，与 bot_token 同级）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpConfig {
-    #[serde(default)]
-    pub enabled: bool,
+    /// 启用 = token 非空（面板「应用」时自动生成）；无字段，避免与 token 不一致
     #[serde(default = "default_http_port")]
     pub port: u16,
     /// true = 监听 0.0.0.0（局域网可达）；false = 仅 127.0.0.1
@@ -97,7 +96,7 @@ pub struct HttpConfig {
 
 impl Default for HttpConfig {
     fn default() -> Self {
-        Self { enabled: false, port: default_http_port(), bind_all: false, token: String::new() }
+        Self { port: default_http_port(), bind_all: false, token: String::new() }
     }
 }
 
