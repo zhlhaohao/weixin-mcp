@@ -19,8 +19,8 @@ src/
 ├── store.rs       唯一有磁盘副作用的模块：state / tokens / pending / events / 日志
 ├── text.rs        出站文本过滤（纯函数）：删参考资料 / [N] / Markdown / 分段
 ├── bridge.rs      入站守护：getupdates → owner 过滤 → 图片落盘 → pending/events；CLI login/poll
-├── mcp.rs         stdio MCP server：notify / wait_reply / fetch_replies / contacts
-└── gui.rs         egui 托盘 + 面板（当前为桩）
+├── mcp.rs         MCP server：notify / wait_reply / fetch_replies / contacts；stdio + Streamable HTTP 两种 transport
+└── gui.rs         nwg 托盘 + 面板（含 HTTP 配置行）
 ```
 
 **依赖方向**：`ilink` ← `store` ← `bridge` / `mcp` ← `gui`。`ilink` 不得 import 其他模块。`bridge` 和 `mcp` 互不依赖，只通过 store 的文件交汇。
@@ -44,9 +44,11 @@ src/
 - 日志永不输出 `bot_token` / `context_token` / `typing_ticket` / `aeskey` / `qrcode`
 
 ### MCP
-- 用 `rmcp` 0.6 的 `#[tool_router]` + `#[tool_handler]` 宏；参数结构体 `#[derive(Deserialize, JsonSchema)]`，用 `Parameters<T>` 包装
+- 用 `rmcp` 0.6 的 `#[tool_router]` + `#[tool_handler(router = self.tool_router)]` 宏；参数结构体 `#[derive(Deserialize, JsonSchema)]`，用 `Parameters<T>` 包装
+- **`get_info` 必须手写**：rmcp 0.6.4 的 `#[tool_handler]` 不生成它（宏展开确认），默认 `ServerCapabilities` 为空，严格客户端会因未声明 tools capability 不调 `tools/list`
 - 工具返回 `Result<String, ErrorData>`（JSON 字符串）——`serde_json::Value` 不满足 `IntoContents`
-- 守护没跑（`state.heartbeat_ms` 超 90s）→ 所有工具返回 `BRIDGE_DOWN`，**不要**在 MCP 进程里兜底起长轮询
+- **bridge 存活判定是注入的**：`WeixinMcp::new(bridge_alive)`——stdio 子进程传 `bridge_alive_from_file`（读 `state.heartbeat_ms`，90s 窗口），HTTP 模式（守护进程内）传 `Backend.bridge_running` 的 `AtomicBool`。**不要**在 MCP 进程里兜底起长轮询
+- **HTTP transport**：`StreamableHttpService` 是 `tower::Service` 不是 axum `Handler`，必须用 `Router::nest_service("/mcp", svc)` 挂载；`LocalSessionManager` 路径是 `session::local::LocalSessionManager`；Bearer 中间件每次请求读 `state.http.token`（面板改 token 即时生效）
 - `notify` 只发 owner；`to` 参数留给未来扩展，当前非 owner 直接拒
 - `image_path` 非空时工具描述必须写明"先 `inspect_image`"——这是 prompt 约定，不是代码能保证的
 
@@ -79,9 +81,10 @@ src/
 | ilink 协议层 + 单测 | ✅ |
 | store / text | ✅ |
 | CLI `login` / `poll` | ✅ 真机验证 2026-12-23 |
-| MCP 4 工具 | ✅ 代码完成，**Inspector 未验证** |
-| nwg 托盘 + 面板 | ✅ 真机验证 2026-12-23（egui 弃用，#3655） |
-| doclens 侧 `mcp_client.py` 加条目 | ⬜ |
+| MCP 4 工具（stdio） | ✅ 真机验证 2026-12-23（JSON-RPC 直喂） |
+| MCP 4 工具（HTTP + Bearer） | ✅ 真机验证 2026-12-24（curl：401 / initialize / tools/list / notify） |
+| nwg 托盘 + 面板 + HTTP 配置 | ✅ 真机验证（egui 弃用，#3655） |
+| doclens 侧接 HTTP MCP | ⬜ 面板配好后加 mcp_servers.json 条目即可 |
 
 ### 真机已回答（详见 DESIGN.md §11）
 

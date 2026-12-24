@@ -35,37 +35,21 @@ cargo build --release
 
 ## 使用
 
-### 1. 登录（一次性）
+### 1. 登录
 
-```bash
-weixin-mcp.exe login
-```
+双击 `weixin-mcp.exe`，窗口自动弹出二维码，用 **bot 微信号**扫码并确认（需要输验证码时在窗口里填）。
+登录态保存到 `%APPDATA%\weixin-mcp\state.json`，之后开机自启不用再扫。登录成功后窗口可关——程序驻留托盘继续长轮询。
 
-终端显示二维码，用 **bot 微信号**扫码并确认。登录态保存到 `%APPDATA%\weixin-mcp\state.json`，之后不用再扫。
-
-### 2. 跑守护（二选一）
-
-**GUI 托盘**（推荐，尚未实现——见 AGENTS.md 路线图）：
-```bash
-weixin-mcp.exe
-```
-
-**CLI 前台**（当前可用）：
-```bash
-weixin-mcp.exe poll
-```
-
-守护进程负责长轮询收你的微信消息，写进 pending 队列。
-
-### 3. 让 agent 能找到你
+### 2. 让 agent 能找到你
 
 守护跑着的时候，用**你自己的微信号**给 bot 发一条任意消息（比如"hi"）。
 这条消息让桥接拿到你的 `context_token`，之后 agent 发的消息才能可靠落到同一会话。
 
-### 4. 接入 MCP 宿主
+### 3. 接入 MCP 宿主
 
-以 doclens 为例，在 MCP 配置里加：
+以 doclens 为例，在 MCP 配置里加。两种入口任选：
 
+**stdio**（本机宿主，无需配置）：
 ```json
 {
   "mcpServers": {
@@ -77,6 +61,21 @@ weixin-mcp.exe poll
 }
 ```
 
+**HTTP**（远端 / 多宿主；在面板勾「HTTP MCP」→ 生成 Token → 应用）：
+```json
+{
+  "mcpServers": {
+    "weixin": {
+      "type": "http",
+      "url": "http://127.0.0.1:6199/mcp",
+      "headers": { "Authorization": "Bearer <面板里的 token>" }
+    }
+  }
+}
+```
+
+两种入口都要求**托盘守护在跑且已登录**，否则工具返回"微信桥接未运行"。
+
 ## MCP 工具
 
 | 工具 | 入参 | 返回 | 说明 |
@@ -86,13 +85,18 @@ weixin-mcp.exe poll
 | `fetch_replies` | `include_expired=false` | `[{id,text,image_path?,ts}]` | 非阻塞拉全部未读（24h 内） |
 | `contacts` | — | `[{id,name,token_ready,last_seen_ms?}]` | 当前只有 owner |
 
-**守护没跑** → 所有工具返回 `"微信桥接未运行：请先启动 weixin-mcp"`。
+**守护没跑或未登录** → 所有工具返回 `"微信桥接未运行：请先启动 weixin-mcp"`。
+
+## 接入 doclens
+
+在 doclens 的 MCP 配置里按上文 **HTTP** 形态添加（stdio 形态也可以）。打开 doclens Web UI 的 MCP 状态页，应看到 `weixin` 已连接、4 个工具已注册。
 
 ## 运行模式
 
 ```
-weixin-mcp.exe            GUI 托盘守护（默认，未实现）
+weixin-mcp.exe            GUI 托盘守护（默认）：长轮询 + 托盘 + 面板 + 可选 HTTP MCP
 weixin-mcp.exe mcp        stdio MCP server（被宿主 spawn）
+weixin-mcp.exe http       无 GUI：长轮询 + HTTP MCP（服务器/调试用，读 state.json 的 http 配置）
 weixin-mcp.exe login      终端二维码登录
 weixin-mcp.exe poll       前台长轮询（调试）
 weixin-mcp.exe data-dir   打印数据目录
@@ -104,7 +108,7 @@ weixin-mcp.exe data-dir   打印数据目录
 
 ```
 %APPDATA%\weixin-mcp\
-├── state.json           登录态 + owner + 游标 + 心跳
+├── state.json           登录态 + owner + 游标 + 心跳 + HTTP 配置
 ├── context_tokens.json  owner → context_token
 ├── pending.jsonl        待 agent 拉取的回复（24h TTL）
 ├── events.jsonl         收发事件流（面板用；入站不记正文）

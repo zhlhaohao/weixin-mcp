@@ -15,28 +15,39 @@
 | 扫码登录 / 托盘常驻 / 消息流 / 自启 | 图片出站（第二版） |
 | 入站图片落盘给路径 | 入站视觉转述（prompt 约定 agent 自己 `inspect_image`） |
 
-## 2. 进程模型：单 exe 双模式
+## 2. 进程模型：单 exe，两种 MCP 入口
 
 ```
-weixin-mcp.exe            → GUI 守护（egui）：托盘 + 主窗口 + 长轮询 getupdates
-weixin-mcp.exe --mcp      → stdio MCP server（被 doclens spawn）：4 个工具，无长轮询
-weixin-mcp.exe login      → CLI 终端二维码（调试用，GUI 的前置验证）
+weixin-mcp.exe            → GUI 守护（nwg）：托盘 + 主窗口 + 长轮询 getupdates + HTTP MCP server（可选）
+weixin-mcp.exe mcp        → stdio MCP server（被宿主 spawn）：4 个工具，无长轮询；经文件与守护通信
+weixin-mcp.exe http       → 无 GUI：长轮询 + HTTP MCP（服务器/调试用）
+weixin-mcp.exe login      → CLI 终端二维码（调试用）
 weixin-mcp.exe poll       → CLI 前台长轮询（调试用）
 ```
 
-两个运行实例通过 `%APPDATA%\weixin-mcp\` 下的文件通信：
+**两种 MCP 入口并存**，宿主任选：
+
+| | stdio（`mcp` 子命令） | HTTP（守护进程内） |
+|---|---|---|
+| 形态 | 宿主 spawn 子进程 | `POST http://host:port/mcp`（Streamable HTTP，stateful） |
+| 认证 | 无（信任 spawn 权限） | `Authorization: Bearer <token>`，每次请求校验 `state.http.token` |
+| bridge 存活判定 | 读 `state.heartbeat_ms`（90s 窗口） | 守护进程内存 `AtomicBool` |
+| 适用 | 本机宿主（doclens、Claude Desktop） | 远端 / 多宿主 / curl 调试 |
+| 默认 | 始终可用 | `state.http.enabled=false`，面板开启 |
+
+守护与 stdio 子进程通过 `%APPDATA%\weixin-mcp\` 下的文件通信：
 
 | 文件 | 写者 | 读者 | 并发策略 |
 |---|---|---|---|
-| `state.json` | GUI（token / base_url / bot_id / owner / sync_buf） | MCP | `fd-lock` 独占写，临时文件 + rename 原子替换 |
+| `state.json` | GUI（token / base_url / bot_id / owner / sync_buf / http 配置） | MCP | `fd-lock` 独占写，临时文件 + rename 原子替换 |
 | `context_tokens.json` | GUI（owner → token） | MCP | 同上 |
-| `pending.jsonl` | GUI 追加 `{id, from, text, image_path, ts, sensitive}` | MCP 读；MCP 追加 `{"ack": id}` 行 | 纯 append，单行原子 |
+| `pending.jsonl` | GUI 追加 `{id, from, text, image_path, ts}` | MCP 读；MCP 追加 `{"ack": id}` 行 | 纯 append，单行原子 |
 | `events.jsonl` | GUI 追加 `in`；MCP 追加 `out` | GUI 面板 tail | 纯 append；1 MB 切文件，保留 5 个 |
 | `inbox/<ts>.<ext>` | GUI 落盘图片 | agent 经路径读 | — |
 | `logs/*.log` | 各自进程 | 人 | 按天滚动保留 7 天 |
 
-**约束**：GUI 没跑 → MCP 所有工具返回 `"微信桥接未运行，请先启动 weixin-mcp"`。
-MCP 进程**不发长轮询**，只做 `sendmessage` / `getconfig` / `sendtyping` 同步 HTTP。
+**约束**：守护没跑 → stdio MCP 所有工具返回 `"微信桥接未运行，请先启动 weixin-mcp"`；HTTP 模式下 server 就在守护进程里，但 bridge 未起（未登录）时同样返回该错误。
+stdio 子进程**不发长轮询**，只做 `sendmessage` / `getconfig` / `sendtyping` 同步 HTTP。
 
 ## 3. 账号与联系人
 
@@ -86,7 +97,7 @@ MCP 进程**不发长轮询**，只做 `sendmessage` / `getconfig` / `sendtyping
 
 无 `raw` 开关。
 
-## 6. MCP 工具（stdio，`rmcp`）
+## 6. MCP 工具（stdio 与 HTTP 共用同一工具层，`rmcp`）
 
 | 工具 | 入参 | 返回 |
 |---|---|---|
@@ -98,7 +109,7 @@ MCP 进程**不发长轮询**，只做 `sendmessage` / `getconfig` / `sendtyping
 工具描述必须写明：`image_path` 非空时先 `inspect_image` 再作答。
 `wait_reply` / `fetch_replies` 拉走即标 `fetched`，不重复返回。
 
-## 7. GUI（egui/eframe）
+## 7. GUI（native-windows-gui）
 
 - **托盘**（`tray-item` crate）：图标三态（绿在线 / 黄连接中 / 红 token 失效或未登录）；
   左键显示窗口；菜单：显示 / 重新登录 / 退出。关窗 = 隐藏。
@@ -106,6 +117,7 @@ MCP 进程**不发长轮询**，只做 `sendmessage` / `getconfig` / `sendtyping
   - 状态卡：账号、owner、token 就绪、上次轮询时间；未登录时内嵌**二维码**（`qrcode` crate 把 `qrcode_img_content` URL 自渲染成 `ColorImage`）+ 验证码输入框 + 状态文字（等待扫码 / 已扫码请确认 / 需要验证码 / 已过期）
   - 消息流：tail `events.jsonl`，最新在底，自动滚动；行格式 `HH:MM:SS ←/→ 对端 摘要`
   - 操作：重新登录（= 换主人）、打开日志文件夹、开机自启开关（HKCU Run）
+  - **HTTP MCP 配置行**：启用 ☑ / 端口（默认 6199）/ 局域网 ☐（0.0.0.0）/ Token（「生成」产生 32 字节 hex，「复制」进剪贴板）/「应用」（重启 server，token 改动即时生效无需重启）；状态文字显示 `http://<bind>/mcp`
 - 中文字体：运行时加载 `C:\Windows\Fonts\msyh.ttc`，不打包。
 - 二维码 5 分钟过期，自动刷新最多 3 次。
 
