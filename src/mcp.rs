@@ -60,6 +60,11 @@ fn default_timeout() -> u64 {
     120
 }
 
+/// 无参工具的参数壳：MCP Python SDK 要求 inputSchema 必含 `type: "object"`，
+/// rmcp 对无参函数生成 `{}` 会被严格客户端拒收（doclens 真机 2026-12-24）
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct EmptyParams {}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FetchRepliesParams {
     /// 是否包含已过期（>24h）的回复
@@ -182,7 +187,7 @@ sensitive=true 表示这是敏感内容（如验证码）：请勿写入任何�
 
     #[tool(description = "列出可联系的微信用户（当前只有 owner = 扫码登录者）。
 返回 [{id, name, token_ready, last_seen_ms?}]。token_ready=false 表示对方尚未回复过，发送可能不在同一会话。")]
-    async fn contacts(&self) -> Result<String, ErrorData> {
+    async fn contacts(&self, Parameters(_): Parameters<EmptyParams>) -> Result<String, ErrorData> {
         let (st, owner) = self.ctx()?;
         let _ = st;
         let token_ready = store::read_tokens().map_err(internal)?.get(&owner).is_some();

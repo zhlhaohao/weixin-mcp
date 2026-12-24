@@ -746,9 +746,6 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         state: RefCell::new(UiState::default()),
     };
 
-    let mut font_token = nwg::Font::default();
-    let _ = nwg::Font::builder().family("Consolas").size(font_pt(14)).build(&mut font_token);
-
     // 图标：assets/ 由 assets/gen_icons.py 从 weixin.svg 生成（改 svg 后重跑脚本）
     const ICON_ONLINE: &[u8] = include_bytes!("../assets/icon_online.ico");
     const ICON_WARN: &[u8] = include_bytes!("../assets/icon_warn.ico");
@@ -807,44 +804,45 @@ fn build_ui(tx_cmd: Sender<UiCmd>, rx_event: Receiver<UiEvent>) -> Result<AppUi>
         .build(&mut app.chk_autostart)?;
 
     // ---- HTTP MCP 配置行：端口 / 局域网 / Token（只读可选中复制）/ 应用 ----
+    // 同行所有控件统一高 28、同 y；Label/CheckBox 文本垂直居中由 Win32 处理，TextBox 字体与 UI 一致
     let st0 = store::read_state().unwrap_or_default();
+    const ROW_H: i32 = 28;
     nwg::Label::builder()
         .text("HTTP MCP 端口")
-        .size(sz(110, 30))
+        .size(sz(110, ROW_H))
         .position(pos(PAD, HTTP_ROW_Y))
         .parent(&app.window)
         .build(&mut app.lbl_port)?;
     nwg::TextBox::builder()
         .text(&st0.http.port.to_string())
         .flags(nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::TAB_STOP)
-        .size(sz(60, 28))
-        .position(pos(PAD + 115, HTTP_ROW_Y))
+        .size(sz(60, 22))
+        .position(pos(PAD + 115, HTTP_ROW_Y + 3))
         .parent(&app.window)
         .build(&mut app.txt_port)?;
     nwg::CheckBox::builder()
         .text("局域网")
-        .size(sz(80, 30))
+        .size(sz(80, ROW_H))
         .position(pos(PAD + 185, HTTP_ROW_Y))
         .check_state(if st0.http.bind_all { nwg::CheckBoxState::Checked } else { nwg::CheckBoxState::Unchecked })
         .parent(&app.window)
         .build(&mut app.chk_bind_all)?;
     nwg::Label::builder()
         .text("Token")
-        .size(sz(44, 30))
+        .size(sz(50, ROW_H))
         .position(pos(PAD + 275, HTTP_ROW_Y))
         .parent(&app.window)
         .build(&mut app.lbl_token)?;
-    // readonly 的 Win32 EDIT 仍可选中复制；显示完整 token（64 hex）
+    // readonly 的 Win32 EDIT 仍可选中复制
     nwg::TextBox::builder()
         .text(&st0.http.token)
         .readonly(true)
         .flags(nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::TAB_STOP)
-        .font(Some(&font_token))
-        .size(sz(90, 28))
-        .position(pos(PAD + 320, HTTP_ROW_Y))
+        .size(sz(90, 22))
+        .position(pos(PAD + 330, HTTP_ROW_Y + 3))
         .parent(&app.window)
         .build(&mut app.txt_token)?;
-    nwg::Button::builder().text("应用").size(sz(60, 28)).position(pos(WIN_W - PAD - 60, HTTP_ROW_Y)).parent(&app.window).build(&mut app.btn_apply_http)?;
+    nwg::Button::builder().text("应用").size(sz(60, ROW_H)).position(pos(WIN_W - PAD - 60, HTTP_ROW_Y)).parent(&app.window).build(&mut app.btn_apply_http)?;
 
     // ---- 登录区（Frame 容器；二维码 252 逻辑像素 + 提示 + 验证码行） ----
     nwg::Frame::builder()
