@@ -310,15 +310,16 @@ async fn serve_http_inner(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     use axum::{Router, middleware::from_fn};
-    use rmcp::transport::streamable_http_server::{session::local::LocalSessionManager, tower::{StreamableHttpServerConfig, StreamableHttpService}};
+    use rmcp::transport::streamable_http_server::{session::never::NeverSessionManager, tower::{StreamableHttpServerConfig, StreamableHttpService}};
 
     let alive2 = alive.clone();
     let mcp = StreamableHttpService::new(
         move || Ok(WeixinMcp::new({ let a = alive2.clone(); move || a() })),
-        Arc::new(LocalSessionManager::default()),
+        // stateless：session 不存服务端内存，进程重启不作废客户端；代价是无 SSE 推送（本服务不用）
+        Arc::new(NeverSessionManager {}),
         StreamableHttpServerConfig {
             sse_keep_alive: Some(Duration::from_secs(15)),
-            stateful_mode: true,
+            stateful_mode: false,
         },
     );
 
@@ -343,7 +344,13 @@ async fn auth_middleware(req: axum::extract::Request, next: axum::middleware::Ne
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
     let expected = store::read_state().map(|s| s.http.token).unwrap_or_default();
+    // 诊断日志：记录方法 / 路径 / 是否带 Authorization / 是否带 session（不记 token 值）
+    let has_auth = req.headers().contains_key(axum::http::header::AUTHORIZATION);
+    let has_session = req.headers().contains_key("mcp-session-id");
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
     if expected.is_empty() {
+        tracing::warn!("http mcp {method} {path}: no token configured -> 403");
         return (StatusCode::FORBIDDEN, "HTTP MCP 未配置 token：请在 weixin-mcp 面板生成").into_response();
     }
     let presented = req
@@ -354,7 +361,12 @@ async fn auth_middleware(req: axum::extract::Request, next: axum::middleware::Ne
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     if presented != expected {
+        tracing::warn!(
+            "http mcp {method} {path}: 401 (auth_header={has_auth} presented_len={} session={has_session})",
+            presented.len()
+        );
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
+    tracing::debug!("http mcp {method} {path}: auth ok (session={has_session})");
     next.run(req).await
 }

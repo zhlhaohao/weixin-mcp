@@ -29,10 +29,11 @@ weixin-mcp.exe poll       → CLI 前台长轮询（调试用）
 
 | | stdio（`mcp` 子命令） | HTTP（守护进程内） |
 |---|---|---|
-| 形态 | 宿主 spawn 子进程 | `POST http://host:port/mcp`（Streamable HTTP，stateful） |
+| 形态 | 宿主 spawn 子进程 | `POST http://host:port/mcp`（Streamable HTTP，**stateless**） |
 | 认证 | 无（信任 spawn 权限） | `Authorization: Bearer <token>`，每次请求校验 `state.http.token` |
 | bridge 存活判定 | 读 `state.heartbeat_ms`（90s 窗口） | 守护进程内存 `AtomicBool` |
 | 适用 | 本机宿主（doclens、Claude Desktop） | 远端 / 多宿主 / curl 调试 |
+| 服务端重启 | stdio 子进程随之退出，宿主重 spawn | **stateless**：session 不存服务端，重启后客户端无需重连（stateful 模式下重启会丢 session，doclens 等客户端不会自动重新 initialize，直接报错——2026-12-24 真机） |
 | 默认 | 始终可用 | 无 token 时不启动；面板「应用」即生成 token 并启动 |
 
 守护与 stdio 子进程通过 `%APPDATA%\weixin-mcp\` 下的文件通信：

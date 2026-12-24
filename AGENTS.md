@@ -48,7 +48,7 @@ src/
 - **`get_info` 必须手写**：rmcp 0.6.4 的 `#[tool_handler]` 不生成它（宏展开确认），默认 `ServerCapabilities` 为空，严格客户端会因未声明 tools capability 不调 `tools/list`
 - 工具返回 `Result<String, ErrorData>`（JSON 字符串）——`serde_json::Value` 不满足 `IntoContents`
 - **bridge 存活判定是注入的**：`WeixinMcp::new(bridge_alive)`——stdio 子进程传 `bridge_alive_from_file`（读 `state.heartbeat_ms`，90s 窗口），HTTP 模式（守护进程内）传 `Backend.bridge_running` 的 `AtomicBool`。**不要**在 MCP 进程里兜底起长轮询
-- **HTTP transport**：`StreamableHttpService` 是 `tower::Service` 不是 axum `Handler`，必须用 `Router::nest_service("/mcp", svc)` 挂载；`LocalSessionManager` 路径是 `session::local::LocalSessionManager`；Bearer 中间件每次请求读 `state.http.token`（面板改 token 即时生效）
+- **HTTP transport**：`StreamableHttpService` 是 `tower::Service` 不是 axum `Handler`，必须用 `Router::nest_service("/mcp", svc)` 挂载；**用 `NeverSessionManager` + `stateful_mode: false`（stateless）**——stateful 模式下服务端重启丢 session，doclens 等客户端不会自动重 initialize，直接报 "Server returned an error response"（2026-12-24 真机排查一小时）；Bearer 中间件每次请求读 `state.http.token`（面板改 token 即时生效）；401 必须记 `warn!`（否则排查无一手证据）
 - `notify` 只发 owner；`to` 参数留给未来扩展，当前非 owner 直接拒
 - `image_path` 非空时工具描述必须写明"先 `inspect_image`"——这是 prompt 约定，不是代码能保证的
 
